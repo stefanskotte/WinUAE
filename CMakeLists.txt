@@ -1726,6 +1726,7 @@ set(WINUAE_CORE_SOURCES
     cdtvcr.cpp
     cfgfile.cpp
     cia.cpp
+    logical_hooks.cpp
     consolehook.cpp
     cpudefs.cpp
     cpustbl.cpp

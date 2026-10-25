@@ -45,6 +45,7 @@
 #ifdef WITH_DRACO
 #include "draco.h"
 #endif
+#include "logical_hooks.h"
 
 bool canbang;
 uaecptr highest_ram;
@@ -584,35 +585,35 @@ static uae_u32 REGPARAM2 chipmem_lget_ce2 (uaecptr addr)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
 	ce2_timeout ();
-	return do_get_mem_long (m);
+	return logical_chip_read(addr, do_get_mem_long (m), 4);
 }
 
 static uae_u32 REGPARAM2 chipmem_wget_ce2 (uaecptr addr)
 {
 	uae_u16 *m, v;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
 	ce2_timeout ();
-	v = do_get_mem_word (m);
+	v = logical_chip_read(addr, do_get_mem_word (m), 2);
 	return v;
 }
 
 static uae_u32 REGPARAM2 chipmem_bget_ce2 (uaecptr addr)
 {
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	ce2_timeout ();
-	return chipmem_bank.baseaddr[addr];
+	return logical_chip_read(addr, chipmem_bank.baseaddr[addr], 1);
 }
 
 static void REGPARAM2 chipmem_lput_ce2 (uaecptr addr, uae_u32 l)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
 	ce2_timeout ();
 	do_put_mem_long (m, l);
@@ -622,7 +623,7 @@ static void REGPARAM2 chipmem_wput_ce2 (uaecptr addr, uae_u32 w)
 {
 	uae_u16 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
 	ce2_timeout ();
 	do_put_mem_word (m, w);
@@ -630,7 +631,7 @@ static void REGPARAM2 chipmem_wput_ce2 (uaecptr addr, uae_u32 w)
 
 static void REGPARAM2 chipmem_bput_ce2 (uaecptr addr, uae_u32 b)
 {
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	ce2_timeout ();
 	chipmem_bank.baseaddr[addr] = b;
 }
@@ -647,35 +648,35 @@ static uae_u32 REGPARAM2 chipmem_lget_limit(uaecptr addr)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	if (addr >= 0x180000 - 3) {
 		return chipmem_noise(addr);
 	}
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
-	return do_get_mem_long(m);
+	return logical_chip_read(addr, do_get_mem_long(m), 4);
 }
 
 static uae_u32 REGPARAM2 chipmem_wget_limit(uaecptr addr)
 {
 	uae_u16 *m, v;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	if (addr >= 0x180000 - 1) {
 		return chipmem_noise(addr);
 	}
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
-	v = do_get_mem_word(m);
+	v = logical_chip_read(addr, do_get_mem_word(m), 2);
 	return v;
 }
 
 static uae_u32 REGPARAM2 chipmem_bget_limit(uaecptr addr)
 {
 	uae_u8 v;
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	if (addr >= 0x180000) {
 		return chipmem_noise(addr);
 	}
-	v = chipmem_bank.baseaddr[addr];
+	v = logical_chip_read(addr, chipmem_bank.baseaddr[addr], 1);
 	return v;
 }
 
@@ -683,7 +684,7 @@ static void REGPARAM2 chipmem_lput_limit(uaecptr addr, uae_u32 l)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	if (addr >= 0x180000) {
 		return;
 	}
@@ -695,7 +696,7 @@ static void REGPARAM2 chipmem_wput_limit(uaecptr addr, uae_u32 w)
 {
 	uae_u16 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	if (addr >= 0x180000) {
 		return;
 	}
@@ -705,7 +706,7 @@ static void REGPARAM2 chipmem_wput_limit(uaecptr addr, uae_u32 w)
 
 static void REGPARAM2 chipmem_bput_limit(uaecptr addr, uae_u32 b)
 {
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	if (addr >= 0x180000) {
 		return;
 	}
@@ -717,26 +718,26 @@ static uae_u32 REGPARAM2 chipmem_lget (uaecptr addr)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
-	return do_get_mem_long (m);
+	return logical_chip_read(addr, do_get_mem_long (m), 4);
 }
 
 static uae_u32 REGPARAM2 chipmem_wget (uaecptr addr)
 {
 	uae_u16 *m, v;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
-	v = do_get_mem_word (m);
+	v = logical_chip_read(addr, do_get_mem_word (m), 2);
 	return v;
 }
 
 static uae_u32 REGPARAM2 chipmem_bget (uaecptr addr)
 {
 	uae_u8 v;
-	addr &= chipmem_bank.mask;
-	v = chipmem_bank.baseaddr[addr];
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
+	v = logical_chip_read(addr, chipmem_bank.baseaddr[addr], 1);
 	return v;
 }
 
@@ -744,7 +745,7 @@ void REGPARAM2 chipmem_lput (uaecptr addr, uae_u32 l)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
 	do_put_mem_long (m, l);
 }
@@ -753,14 +754,14 @@ void REGPARAM2 chipmem_wput (uaecptr addr, uae_u32 w)
 {
 	uae_u16 *m;
 
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
 	do_put_mem_word (m, w);
 }
 
 void REGPARAM2 chipmem_bput (uaecptr addr, uae_u32 b)
 {
-	addr &= chipmem_bank.mask;
+	addr = logical_chip_addr(addr) & chipmem_bank.mask;
 	chipmem_bank.baseaddr[addr] = b;
 }
 
@@ -798,37 +799,37 @@ static uae_u32 REGPARAM2 chipmem_agnus_lget (uaecptr addr)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_full_mask;
+	addr = logical_chip_addr(addr) & chipmem_full_mask;
 	if (addr >= chipmem_full_size - 3)
 		return chipmem_noise(addr);
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
-	return do_get_mem_long (m);
+	return logical_chip_read(addr, do_get_mem_long (m), 4);
 }
 
 uae_u32 REGPARAM2 chipmem_agnus_wget (uaecptr addr)
 {
 	uae_u16 *m;
 
-	addr &= chipmem_full_mask;
+	addr = logical_chip_addr(addr) & chipmem_full_mask;
 	if (addr >= chipmem_full_size - 1)
 		return chipmem_noise(addr);
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
-	return do_get_mem_word (m);
+	return logical_chip_read(addr, do_get_mem_word (m), 2);
 }
 
 static uae_u32 REGPARAM2 chipmem_agnus_bget (uaecptr addr)
 {
-	addr &= chipmem_full_mask;
+	addr = logical_chip_addr(addr) & chipmem_full_mask;
 	if (addr >= chipmem_full_size)
 		return chipmem_noise(addr);
-	return chipmem_bank.baseaddr[addr];
+	return logical_chip_read(addr, chipmem_bank.baseaddr[addr], 1);
 }
 
 static void REGPARAM2 chipmem_agnus_lput (uaecptr addr, uae_u32 l)
 {
 	uae_u32 *m;
 
-	addr &= chipmem_full_mask;
+	addr = logical_chip_addr(addr) & chipmem_full_mask;
 	if (addr >= chipmem_full_size - 3)
 		return;
 	m = (uae_u32 *)(chipmem_bank.baseaddr + addr);
@@ -839,7 +840,7 @@ void REGPARAM2 chipmem_agnus_wput (uaecptr addr, uae_u32 w)
 {
 	uae_u16 *m;
 
-	addr &= chipmem_full_mask;
+	addr = logical_chip_addr(addr) & chipmem_full_mask;
 	if (addr >= chipmem_full_size - 1)
 		return;
 	m = (uae_u16 *)(chipmem_bank.baseaddr + addr);
@@ -848,7 +849,7 @@ void REGPARAM2 chipmem_agnus_wput (uaecptr addr, uae_u32 w)
 
 static void REGPARAM2 chipmem_agnus_bput (uaecptr addr, uae_u32 b)
 {
-	addr &= chipmem_full_mask;
+	addr = logical_chip_addr(addr) & chipmem_full_mask;
 	if (addr >= chipmem_full_size)
 		return;
 	chipmem_bank.baseaddr[addr] = b;

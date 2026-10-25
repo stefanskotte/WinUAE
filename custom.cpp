@@ -53,6 +53,7 @@
 #ifdef WITH_SPECIALMONITORS
 #include "specialmonitors.h"
 #endif
+#include "logical_hooks.h"
 
 #define VPOSW_DISABLED 0
 #define VPOSW_DEBUG 0
@@ -7178,8 +7179,8 @@ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool i
 
 	switch (addr & 0x1fe) {
 	case 0x002: v = DMACONR(); break;
-	case 0x004: v = VPOSR(); break;
-	case 0x006: v = VHPOSR(); break;
+	case 0x004: v = logical_beam_read(0, VPOSR()); break;
+	case 0x006: v = logical_beam_read(1, VHPOSR()); break;
 
 	case 0x00A: v = JOY0DAT(); break;
 	case 0x00C: v = JOY1DAT(); break;
@@ -7190,9 +7191,9 @@ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool i
 	case 0x014: v = POT1DAT(); break;
 	case 0x016: v = POTGOR(); break;
 #ifdef SERIAL_PORT
-	case 0x018: v = SERDATR(); break;
+	case 0x018: v = logical_serdatr(SERDATR()); break;
 #else
-	case 0x018: v = 0x3000 /* no data */; break;
+	case 0x018: v = logical_serdatr(0x3000) /* no data */; break;
 #endif
 	case 0x01A: v = DSKBYTR(hpos); break;
 	case 0x01C: v = INTENAR(); break;
@@ -7389,7 +7390,7 @@ static int custom_wput_agnus(int addr, uae_u32 value, int noget)
 	case 0x02C: VHPOSW(value); break;
 	case 0x02E: COPCON(value); break;
 #ifdef SERIAL_PORT
-	case 0x030: SERDAT(value); break;
+	case 0x030: if (!logical_serdat_blocked()) SERDAT(value); break;
 	case 0x032: SERPER(value); break;
 #else
 	case 0x030: break;
@@ -11234,6 +11235,7 @@ static void custom_trigger_start(void)
 		vsync_handler_post();
 
 		vsync_counter++;
+		logical_vsync();
 		COPJMP(1, true);
 
 		if (bplcon0 & 4) {
@@ -11259,6 +11261,7 @@ static void custom_trigger_start(void)
 			vsync_handler_post();
 
 			vsync_counter++;
+			logical_vsync();
 
 		} else {
 

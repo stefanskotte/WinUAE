@@ -57,6 +57,7 @@
 #include "rtc.h"
 #include "devices.h"
 #include "keyboard_mcu.h"
+#include "logical_hooks.h"
 
 #define CIAA_DEBUG_R 0
 #define CIAA_DEBUG_W 0
@@ -2141,6 +2142,7 @@ static void WriteCIAA(uae_u16 addr, uae_u8 val, uae_u32 *flags)
 			write_log(_T("BFE101 W %02X %s\n"), val, debuginfo(0));
 #endif
 		c->prb = val;
+		logical_ciaa_prb_write(val, c->drb);
 		dongle_cia_write(0, reg, c->drb, val);
 #ifdef ARCADIA
 		alg_parallel_port(c->drb, val);
@@ -2275,6 +2277,7 @@ static void WriteCIAB(uae_u16 addr, uae_u8 val, uae_u32 *flags)
 		dongle_cia_write(1, reg, c->dra, val);
 		write_ciab_serial(val, c->pra, c->dra, c->dra);
 		c->pra = val;
+		logical_ciab_pa_write(c->pra, c->dra);
 #ifdef SERIAL_PORT
 		serial_writestatus(c->pra, c->dra);
 #endif
@@ -2306,6 +2309,7 @@ static void WriteCIAB(uae_u16 addr, uae_u8 val, uae_u32 *flags)
 		dongle_cia_write(1, reg, c->pra, val);
 		write_ciab_serial(c->pra, c->pra, val, c->dra);
 		c->dra = val;
+		logical_ciab_pa_write(c->pra, c->dra);
 #ifdef SERIAL_PORT
 		if (currprefs.use_serial)
 			serial_writestatus(c->pra, c->dra);
