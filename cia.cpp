@@ -1901,6 +1901,8 @@ static uae_u8 ReadCIAA(uae_u32 addr, uae_u32 *flags)
 	int reg = addr & 15;
 
 	compute_passed_time();
+	if (reg == 13)
+		logical_ciaa_icr_read();
 
 #if CIAA_DEBUG_R > 0
 	if (CIAA_DEBUG_R > 1 || (munge24 (M68K_GETPC) & 0xFFF80000) != 0xF80000)
@@ -2067,6 +2069,7 @@ static uae_u8 ReadCIAB(uae_u32 addr, uae_u32 *flags)
 			tmp &= ~c->dra;
 			tmp |= c->pra & c->dra;
 		}
+		tmp = logical_ciab_pa_read(tmp, c->dra);
 
 		return tmp;
 	case 1:

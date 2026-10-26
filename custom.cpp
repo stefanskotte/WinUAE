@@ -6611,6 +6611,7 @@ static void trigger_vsync_line(void)
 // executed at start of scanline
 static void hsync_handler(bool vs)
 {
+	logical_hsync();
 	hsync_handler_pre(vs);
 	if (vs) {
 		vsync_done = true;

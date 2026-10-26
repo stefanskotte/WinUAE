@@ -6,12 +6,27 @@
  *
  *   LOGICAL_TTL_LOG=<path>          decode CIA-B PA0 bit-bang serial (9600 8N1)
  *                                   into <path>; per-char timing in <path>.timing
+ *                                   ("bit_us_min bit_us_max framing_ok=N frame=F",
+ *                                   F = vsync_counter when the character ended)
  *   LOGICAL_LED_LOG=<path>          log CIA-A PRB writes (DDRB=$FF) as
  *                                   "<frame> <hex byte>"
  *   LOGICAL_FAULT_CHIP_STUCK=b:v    chip RAM data bus bit b (0-31) reads as v
  *   LOGICAL_FAULT_CHIP_ALIAS=n      chip RAM address bit n (2-20) forced to 0
  *   LOGICAL_FAULT_BEAM_FREEZE=1     VPOSR/VHPOSR return their first-read value
  *   LOGICAL_FAULT_PAULA_DEAD=1      SERDATR TBE/TSRE read 0, SERDAT ignored
+ *   LOGICAL_TTL_IN=<path>           TTL encoder: drive parallel POUT (CIA-B PA1,
+ *                                   read as a level when DDRA bit 1 is 0) and
+ *                                   ACK (CIA-A FLAG, falling edges) - one line,
+ *                                   as a cable with pins 10 and 12 tied - as
+ *                                   9600 8N1. File lines: "FRAME[:LINE] HEX..."
+ *                                   = from VBlank frame FRAME (vsync_counter),
+ *                                   raster line LINE (default 0), send those
+ *                                   bytes back to back. HEX = byte pairs, with or
+ *                                   without spaces; '#' starts a comment. A line
+ *                                   whose time has passed starts when the
+ *                                   previous one ends. The line idles high.
+ *   LOGICAL_FAULT_ACK_LOW=1         the POUT/ACK line is held low from reset
+ *                                   (overrides LOGICAL_TTL_IN; no FLAG edge)
  *
  * With no variables set every hook is a no-op.
  */
@@ -44,6 +59,9 @@ void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb);	/* after CIA-A PRB write */
 void logical_vsync(void);				/* once per frame */
 uae_u16 logical_beam_read(int reg, uae_u16 v);		/* reg 0 = VPOSR, 1 = VHPOSR */
 uae_u16 logical_serdatr(uae_u16 v);
+uae_u8 logical_ciab_pa_read(uae_u8 v, uae_u8 dra);	/* CIA-B PRA read value */
+void logical_ciaa_icr_read(void);			/* before a CIA-A ICR read */
+void logical_hsync(void);				/* once per raster line */
 bool logical_serdat_blocked(void);
 
 #endif /* UAE_LOGICAL_HOOKS_H */

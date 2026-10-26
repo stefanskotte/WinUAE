@@ -15,6 +15,7 @@
 #include "options.h"
 #include "events.h"
 #include "custom.h"
+#include "cia.h"
 #include "logical_hooks.h"
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
@@ -68,7 +69,8 @@ static void ttl_finish(void)
 	fputc(byte, ttl_log);
 	fflush(ttl_log);
 	if (ttl_timing) {
-		fprintf(ttl_timing, "%.2f %.2f framing_ok=%d\n", lo, hi, framing_ok);
+		fprintf(ttl_timing, "%.2f %.2f framing_ok=%d frame=%u\n", lo, hi, framing_ok,
+			(unsigned)vsync_counter);
 		fflush(ttl_timing);
 	}
 	ttl_in_frame = false;
@@ -114,6 +116,153 @@ void logical_vsync(void)
 	/* flush a final character whose stop bit has no following edge */
 	if (ttl_log && ttl_in_frame)
 		ttl_advance(cpu_now());
+}
+
+/* ---- TTL encoder: LOGICAL_TTL_IN drives POUT (CIA-B PA1) + ACK (FLAG) ---- */
+
+struct rx_burst {
+	unsigned frame;
+	int line;
+	std::vector<uae_u8> bytes;
+};
+static std::vector<rx_burst> rx_bursts;
+static size_t rx_next;			/* next burst to start */
+static bool rx_enabled, rx_stuck_low;
+static int rx_level = 1;		/* line level after the last processed bit boundary */
+static bool rx_active;
+static double rx_t0;			/* start of the current burst (CPU clocks) */
+static std::vector<int> rx_bits;	/* bit levels of the current burst */
+static size_t rx_pos;			/* next bit boundary to process */
+
+static void rx_begin(size_t i, double t0)
+{
+	rx_bits.clear();
+	for (uae_u8 b : rx_bursts[i].bytes) {
+		rx_bits.push_back(0);
+		for (int k = 0; k < 8; k++)
+			rx_bits.push_back((b >> k) & 1);
+		rx_bits.push_back(1);
+	}
+	rx_t0 = t0;
+	rx_pos = 0;
+	rx_active = true;
+}
+
+/* Apply every bit boundary up to time t: FLAG on each falling edge. */
+static void rx_process(double t)
+{
+	while (rx_active) {
+		double tb = rx_t0 + rx_pos * ttl_bit;
+		if (tb > t)
+			break;
+		int level = rx_pos < rx_bits.size() ? rx_bits[rx_pos] : 1;
+		if (rx_level && !level)
+			cia_parallelack();
+		rx_level = level;
+		if (rx_pos++ < rx_bits.size())
+			continue;
+		rx_active = false;	/* burst done; a late next one follows on */
+		if (rx_next < rx_bursts.size() && rx_bursts[rx_next].frame < vsync_counter)
+			rx_begin(rx_next++, tb);
+	}
+}
+
+static int rx_line_level(void)
+{
+	if (rx_stuck_low)
+		return 0;
+	rx_process(cpu_now());
+	if (!rx_active)
+		return 1;
+	double t = cpu_now();
+	if (t < rx_t0)
+		return 1;
+	size_t i = (size_t)((t - rx_t0) / ttl_bit);
+	return i < rx_bits.size() ? rx_bits[i] : 1;
+}
+
+uae_u8 logical_ciab_pa_read(uae_u8 v, uae_u8 dra)
+{
+	if (!rx_enabled || (dra & 2))
+		return v;
+	return (v & ~2) | (rx_line_level() << 1);
+}
+
+void logical_ciaa_icr_read(void)
+{
+	if (rx_enabled && !rx_stuck_low)
+		rx_process(cpu_now());
+}
+
+void logical_hsync(void)
+{
+	if (!rx_enabled || rx_stuck_low)
+		return;
+	rx_process(cpu_now());
+	if (!rx_active && rx_next < rx_bursts.size()) {
+		const rx_burst &b = rx_bursts[rx_next];
+		/* hsync runs before vsync_counter++ on the frame's first line, so
+		 * frame F line L is reached when vsync_counter == F and vpos >= L */
+		if (b.frame < vsync_counter || (b.frame == vsync_counter && vpos >= b.line))
+			rx_begin(rx_next++, cpu_now());
+	}
+}
+
+static void rx_load(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		fprintf(stderr, "logical_hooks: cannot open %s\n", path);
+		return;
+	}
+	char buf[4096];
+	int n = 0;
+	while (fgets(buf, sizeof buf, f)) {
+		n++;
+		char *c = strchr(buf, '#');
+		if (c)
+			*c = 0;
+		char *p = buf;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!*p || *p == '\n' || *p == '\r')
+			continue;
+		rx_burst b;
+		char *e;
+		b.frame = (unsigned)strtoul(p, &e, 10);
+		b.line = 0;
+		if (e == p) {
+			fprintf(stderr, "logical_hooks: %s:%d: bad frame\n", path, n);
+			continue;
+		}
+		p = e;
+		if (*p == ':') {
+			b.line = (int)strtol(p + 1, &e, 10);
+			p = e;
+		}
+		int hi = -1;
+		for (; *p; p++) {
+			int d;
+			if (*p >= '0' && *p <= '9')
+				d = *p - '0';
+			else if (*p >= 'a' && *p <= 'f')
+				d = *p - 'a' + 10;
+			else if (*p >= 'A' && *p <= 'F')
+				d = *p - 'A' + 10;
+			else
+				continue;
+			if (hi < 0) {
+				hi = d;
+			} else {
+				b.bytes.push_back((uae_u8)(hi * 16 + d));
+				hi = -1;
+			}
+		}
+		if (!b.bytes.empty())
+			rx_bursts.push_back(b);
+	}
+	fclose(f);
+	rx_enabled = true;
 }
 
 /* ---- LED log ---- */
@@ -209,6 +358,13 @@ static void logical_hooks_init(void)
 		beam_freeze = true;
 	if ((s = getenv("LOGICAL_FAULT_PAULA_DEAD")) && atoi(s))
 		paula_dead = true;
+	if ((s = getenv("LOGICAL_TTL_IN")) && *s)
+		rx_load(s);
+	if ((s = getenv("LOGICAL_FAULT_ACK_LOW")) && atoi(s)) {
+		rx_enabled = true;
+		rx_stuck_low = true;
+		rx_level = 0;
+	}
 }
 
 static struct logical_hooks_initialiser {
