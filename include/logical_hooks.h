@@ -25,6 +25,9 @@
  *                                   without spaces; '#' starts a comment. A line
  *                                   whose time has passed starts when the
  *                                   previous one ends. The line idles high.
+ *                                   "FRAME[:LINE] LOW" holds the line low from
+ *                                   then on (a terminal BREAK, an unpowered
+ *                                   adapter); "FRAME[:LINE] HIGH" releases it.
  *   LOGICAL_FAULT_ACK_LOW=1         the POUT/ACK line is held low from reset
  *                                   (overrides LOGICAL_TTL_IN; no FLAG edge)
  *

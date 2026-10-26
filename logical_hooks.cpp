@@ -123,6 +123,7 @@ void logical_vsync(void)
 struct rx_burst {
 	unsigned frame;
 	int line;
+	int hold;			/* -1: bytes; 0: line held low from here; 1: released */
 	std::vector<uae_u8> bytes;
 };
 static std::vector<rx_burst> rx_bursts;
@@ -133,9 +134,21 @@ static bool rx_active;
 static double rx_t0;			/* start of the current burst (CPU clocks) */
 static std::vector<int> rx_bits;	/* bit levels of the current burst */
 static size_t rx_pos;			/* next bit boundary to process */
+static int rx_held = -1;		/* 0: the line is held low (LOW line), -1: free */
 
 static void rx_begin(size_t i, double t0)
 {
+	if (rx_bursts[i].hold >= 0) {
+		/* LOW / HIGH: hold the line low from now on, or release it */
+		if (rx_bursts[i].hold == 0 && rx_held < 0 && rx_level)
+			cia_parallelack();
+		rx_held = rx_bursts[i].hold ? -1 : 0;
+		if (rx_held < 0)
+			rx_level = 1;
+		else
+			rx_level = 0;
+		return;
+	}
 	rx_bits.clear();
 	for (uae_u8 b : rx_bursts[i].bytes) {
 		rx_bits.push_back(0);
@@ -156,13 +169,16 @@ static void rx_process(double t)
 		if (tb > t)
 			break;
 		int level = rx_pos < rx_bits.size() ? rx_bits[rx_pos] : 1;
+		if (rx_held == 0)
+			level = 0;	/* (bytes under a held-low line are lost) */
 		if (rx_level && !level)
 			cia_parallelack();
 		rx_level = level;
 		if (rx_pos++ < rx_bits.size())
 			continue;
 		rx_active = false;	/* burst done; a late next one follows on */
-		if (rx_next < rx_bursts.size() && rx_bursts[rx_next].frame < vsync_counter)
+		while (!rx_active && rx_next < rx_bursts.size() &&
+		       rx_bursts[rx_next].frame < vsync_counter)
 			rx_begin(rx_next++, tb);
 	}
 }
@@ -172,6 +188,8 @@ static int rx_line_level(void)
 	if (rx_stuck_low)
 		return 0;
 	rx_process(cpu_now());
+	if (rx_held == 0)
+		return 0;
 	if (!rx_active)
 		return 1;
 	double t = cpu_now();
@@ -204,7 +222,7 @@ void logical_hsync(void)
 		/* hsync runs before vsync_counter++ on the frame's first line, so
 		 * frame F line L is reached when vsync_counter == F and vpos >= L */
 		if (b.frame < vsync_counter || (b.frame == vsync_counter && vpos >= b.line))
-			rx_begin(rx_next++, cpu_now());
+			rx_begin(rx_next++, cpu_now());	/* a LOW/HIGH line: the next one */
 	}
 }
 
@@ -228,6 +246,7 @@ static void rx_load(const char *path)
 		if (!*p || *p == '\n' || *p == '\r')
 			continue;
 		rx_burst b;
+		b.hold = -1;
 		char *e;
 		b.frame = (unsigned)strtoul(p, &e, 10);
 		b.line = 0;
@@ -239,6 +258,13 @@ static void rx_load(const char *path)
 		if (*p == ':') {
 			b.line = (int)strtol(p + 1, &e, 10);
 			p = e;
+		}
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!strncmp(p, "LOW", 3) || !strncmp(p, "HIGH", 4)) {
+			b.hold = p[0] == 'L' ? 0 : 1;
+			rx_bursts.push_back(b);
+			continue;
 		}
 		int hi = -1;
 		for (; *p; p++) {
