@@ -318,18 +318,94 @@ static uae_u16 pin_data = 0x0100;	/* receive buffer (stop bit in bit 8) */
 static bool pin_ovrun;
 static unsigned pin_overruns;
 
-static void pin_deliver(uae_u8 b)
+extern uae_u16 serper;			/* od-unix/serial.cpp: the last SERPER write */
+static bool loop_on;			/* LOGICAL_PAULA_LOOPBACK */
+static unsigned pin_wrongrate;
+
+/* Bit time (CPU clocks) at the current SERPER: (SERPER & $7FFF) + 1 colour
+ * clocks; a character is 10 bits (8N1), 11 with SERPER bit 15 (LONG). */
+static double ser_char_time(void)
+{
+	return ((serper & 0x7fff) + 1) * 4.0 * ((serper & 0x8000) ? 11 : 10);
+}
+
+/* SERPER within 3 % of 370 (9600 baud on a PAL colour clock)? */
+static bool ser_at_9600(void)
+{
+	int p = serper & 0x7fff;
+	return !(serper & 0x8000) && p >= 359 && p <= 381;
+}
+
+static void pin_land(uae_u8 b, const char *src)
 {
 	if (intreq & 0x0800) {
 		pin_ovrun = true;
 		pin_overruns++;
-		fprintf(stderr, "logical_hooks: PAULA_IN overrun (%u): $%02x replaces $%02x, frame %u\n",
-			pin_overruns, b, pin_data & 0xff, (unsigned)vsync_counter);
+		fprintf(stderr, "logical_hooks: %s overrun (%u): $%02x replaces $%02x, frame %u\n",
+			src, pin_overruns, b, pin_data & 0xff, (unsigned)vsync_counter);
 	} else {
 		pin_ovrun = false;
 	}
 	pin_data = 0x0100 | b;
 	INTREQ_INT(11, 0);
+}
+
+/* A LOGICAL_PAULA_IN byte: the terminal sends at 9600; at another SERPER
+ * Paula would receive garbage, so the byte is lost (and logged). */
+static void pin_deliver(uae_u8 b)
+{
+	if (!ser_at_9600()) {
+		pin_wrongrate++;
+		fprintf(stderr, "logical_hooks: PAULA_IN at SERPER $%04x (%u): $%02x lost, frame %u\n",
+			serper, pin_wrongrate, b, (unsigned)vsync_counter);
+		return;
+	}
+	pin_land(b, "PAULA_IN");
+}
+
+/* ---- Paula loopback plug: LOGICAL_PAULA_LOOPBACK (TXD -> RXD) ---- */
+
+static double tx_shift_end;		/* the byte being shifted out ends (CPU clocks) */
+static bool tx_buf_full;		/* SERDAT written, not yet in the shift register */
+static uae_u16 tx_buf;
+static std::vector<std::pair<double, uae_u8> > loop_q;	/* bytes on their way back */
+
+static void tx_shift(double t0, uae_u16 w)
+{
+	double e = t0 + ser_char_time();
+	loop_q.push_back(std::make_pair(e, (uae_u8)w));
+	tx_shift_end = e;
+}
+
+/* Move the buffer into the shift register when it empties; land every looped
+ * byte whose stop bit has ended by time t. */
+static void loop_process(double t)
+{
+	if (!loop_on)
+		return;
+	while (tx_buf_full && t >= tx_shift_end) {
+		tx_buf_full = false;
+		tx_shift(tx_shift_end, tx_buf);
+	}
+	size_t n = 0;
+	while (n < loop_q.size() && loop_q[n].first <= t)
+		pin_land(loop_q[n++].second, "PAULA_LOOPBACK");
+	if (n)
+		loop_q.erase(loop_q.begin(), loop_q.begin() + n);
+}
+
+void logical_serdat_write(uae_u16 w)
+{
+	if (!loop_on)
+		return;
+	double t = cpu_now();
+	loop_process(t);
+	if (!tx_buf_full && t >= tx_shift_end) {
+		tx_shift(t, w);
+	} else {
+		tx_buf = w;		/* (a write over a full buffer replaces it) */
+		tx_buf_full = true;
+	}
 }
 
 static void pin_start(size_t i, double t0)
@@ -358,8 +434,14 @@ static void pin_process(double t)
 
 uae_u16 logical_paula_serdatr(void)
 {
-	pin_process(cpu_now());
-	uae_u16 v = (pin_data & 0x03ff) | 0x3000 | 0x0800;	/* TBE, TSRE, RXD idle high */
+	double t = cpu_now();
+	pin_process(t);
+	loop_process(t);
+	uae_u16 v = (pin_data & 0x03ff) | 0x0800;		/* RXD idle high */
+	if (!loop_on || !tx_buf_full)
+		v |= 0x2000;					/* TBE */
+	if (!loop_on || (!tx_buf_full && t >= tx_shift_end))
+		v |= 0x1000;					/* TSRE */
 	if (intreq & 0x0800) {
 		v |= 0x4000;
 		if (pin_ovrun)
@@ -371,6 +453,7 @@ uae_u16 logical_paula_serdatr(void)
 static void pin_hsync(void)
 {
 	pin_process(cpu_now());
+	loop_process(cpu_now());
 	if (!pin_active && pin_next < pin_bursts.size()) {
 		const rx_burst &b = pin_bursts[pin_next];
 		if (b.frame < vsync_counter || (b.frame == vsync_counter && vpos >= b.line))
@@ -479,6 +562,10 @@ static void logical_hooks_init(void)
 		logical_cia_dead = true;
 	if ((s = getenv("LOGICAL_PAULA_IN")) && *s)
 		logical_paula_in = load_bursts(s, pin_bursts, false);
+	if ((s = getenv("LOGICAL_PAULA_LOOPBACK")) && atoi(s)) {
+		loop_on = true;
+		logical_paula_in = true;	/* the modelled SERDATR */
+	}
 	if ((s = getenv("LOGICAL_FAULT_ACK_LOW")) && atoi(s)) {
 		rx_enabled = true;
 		rx_stuck_low = true;

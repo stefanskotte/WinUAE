@@ -45,8 +45,22 @@
  *                                   byte), OVRUN when a byte lands while RBF is
  *                                   still set (the new byte replaces the old one;
  *                                   "logical_hooks: PAULA_IN overrun" on stderr),
- *                                   TBE/TSRE always set; the TCP serial port then
- *                                   receives nothing
+ *                                   TBE/TSRE always set (with LOGICAL_PAULA_LOOPBACK
+ *                                   the modelled transmitter's). Bytes land only
+ *                                   while SERPER is within 3 % of 370 (9600 on PAL);
+ *                                   otherwise they are lost ("PAULA_IN at SERPER"
+ *                                   on stderr). SERDATR's value comes from this
+ *                                   model; the TCP port's own receive path is not
+ *                                   gated (it may still raise INTREQ RBF if a TCP
+ *                                   client sends: run.sh's nc -d never does)
+ *   LOGICAL_PAULA_LOOPBACK=1        a DB25 loopback plug (TXD -> RXD): every SERDAT
+ *                                   byte comes back on RXD when its stop bit has
+ *                                   been sent at the current SERPER rate; the
+ *                                   transmitter is modelled (TBE clear while the
+ *                                   buffer waits for the shift register, TSRE
+ *                                   while shifting). Uses the LOGICAL_PAULA_IN
+ *                                   SERDATR model (both may be set); its overruns
+ *                                   are logged as "PAULA_LOOPBACK overrun"
  *
  * With no variables set every hook is a no-op.
  */
@@ -60,6 +74,7 @@ extern bool logical_ciaa_ta_dead;		/* LOGICAL_FAULT_CIAA_TA_DEAD */
 extern bool logical_cia_dead;			/* LOGICAL_FAULT_CIA_DEAD */
 extern bool logical_paula_in;			/* LOGICAL_PAULA_IN set */
 uae_u16 logical_paula_serdatr(void);		/* SERDATR with LOGICAL_PAULA_IN */
+void logical_serdat_write(uae_u16 w);		/* a SERDAT write (loopback model) */
 static inline bool logical_ciaa_ta_dead_num(int num)	/* num: 0 = CIA-A */
 {
 	return num == 0 && logical_ciaa_ta_dead;

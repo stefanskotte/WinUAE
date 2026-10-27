@@ -7391,7 +7391,7 @@ static int custom_wput_agnus(int addr, uae_u32 value, int noget)
 	case 0x02C: VHPOSW(value); break;
 	case 0x02E: COPCON(value); break;
 #ifdef SERIAL_PORT
-	case 0x030: if (!logical_serdat_blocked()) SERDAT(value); break;
+	case 0x030: if (!logical_serdat_blocked()) { logical_serdat_write(value); SERDAT(value); } break;
 	case 0x032: SERPER(value); break;
 #else
 	case 0x030: break;
