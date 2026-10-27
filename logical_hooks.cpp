@@ -19,6 +19,7 @@
 #include "logical_hooks.h"
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
+bool logical_ciaa_ta_dead = false;
 int logical_chip_stuck_bit = -1;
 
 static int chip_stuck_val;
@@ -386,6 +387,8 @@ static void logical_hooks_init(void)
 		paula_dead = true;
 	if ((s = getenv("LOGICAL_TTL_IN")) && *s)
 		rx_load(s);
+	if ((s = getenv("LOGICAL_FAULT_CIAA_TA_DEAD")) && atoi(s))
+		logical_ciaa_ta_dead = true;
 	if ((s = getenv("LOGICAL_FAULT_ACK_LOW")) && atoi(s)) {
 		rx_enabled = true;
 		rx_stuck_low = true;

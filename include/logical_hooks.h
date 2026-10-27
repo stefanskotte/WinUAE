@@ -30,6 +30,9 @@
  *                                   adapter); "FRAME[:LINE] HIGH" releases it.
  *   LOGICAL_FAULT_ACK_LOW=1         the POUT/ACK line is held low from reset
  *                                   (overrides LOGICAL_TTL_IN; no FLAG edge)
+ *   LOGICAL_FAULT_CIAA_TA_DEAD=1    CIA-A timer A never counts (E clock or CNT):
+ *                                   its counter keeps the loaded value, it never
+ *                                   underflows (no ICR TA flag, no one-shot stop)
  *
  * With no variables set every hook is a no-op.
  */
@@ -39,6 +42,11 @@
 #include "uae/types.h"
 
 extern uae_u32 logical_chip_alias_mask;	/* ANDed into chip addresses */
+extern bool logical_ciaa_ta_dead;		/* LOGICAL_FAULT_CIAA_TA_DEAD */
+static inline bool logical_ciaa_ta_dead_num(int num)	/* num: 0 = CIA-A */
+{
+	return num == 0 && logical_ciaa_ta_dead;
+}
 extern int logical_chip_stuck_bit;	/* -1 = no stuck-bit fault */
 
 uae_u32 logical_chip_stuck(uaecptr addr, uae_u32 v, int size);

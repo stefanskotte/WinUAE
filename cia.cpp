@@ -371,7 +371,7 @@ static void compute_passed_time_cia(int num, uae_u32 ciaclocks)
 	c->t[0].passed = 0;
 	c->t[1].passed = 0;
 
-	if ((c->t[0].cr & (CR_INMODE | CR_START)) == CR_START) {
+	if ((c->t[0].cr & (CR_INMODE | CR_START)) == CR_START && !logical_ciaa_ta_dead_num(num)) {
 		uae_u32 cc = ciaclocks;
 		int pipe = bitstodelay(c->t[0].inputpipe);
 		if (cc > pipe) {
@@ -427,7 +427,7 @@ static uae_u8 cia_inmode_cnt(int num)
 	bool decb = false;
 
 	// A INMODE=1 (count CNT pulses)
-	if ((c->t[0].cr & (CR_INMODE | CR_START)) == (CR_INMODE | CR_START)) {
+	if ((c->t[0].cr & (CR_INMODE | CR_START)) == (CR_INMODE | CR_START) && !logical_ciaa_ta_dead_num(num)) {
 		if (c->t[0].timer == 0) {
 			icr |= ICR_A;
 			timer_reset(&c->t[0]);
@@ -564,7 +564,9 @@ static void CIA_update_check(void)
 
 		// Timer A
 		int cc = 0;
-		if ((c->t[0].cr & (CR_INMODE | CR_START)) == CR_START || c->t[0].inputpipe) {
+		if (logical_ciaa_ta_dead_num(num)) {
+			c->t[0].inputpipe = 0;	/* LOGICAL_FAULT_CIAA_TA_DEAD: never counts */
+		} else if ((c->t[0].cr & (CR_INMODE | CR_START)) == CR_START || c->t[0].inputpipe) {
 			cc = process_pipe(&c->t[0], ciaclocks, CR_INMODE | CR_START, &ovfl[0], loaded3[0]);
 		}
 		if (cc > 0) {
@@ -701,7 +703,7 @@ static void CIA_calctimers(void)
 		int idx = num * 2;
 		bool counting[2] = { false, false };
 
-		if ((c->t[0].cr & (CR_INMODE | CR_START)) == CR_START) {
+		if ((c->t[0].cr & (CR_INMODE | CR_START)) == CR_START && !logical_ciaa_ta_dead_num(num)) {
 			int pipe = bitstodelay(c->t[0].inputpipe);
 			timevals[idx + 0] = DIV10 * (c->t[0].timer + pipe);
 			if (!timevals[idx + 0]) {
