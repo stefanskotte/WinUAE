@@ -28,6 +28,16 @@
  *                                   "FRAME[:LINE] LOW" holds the line low from
  *                                   then on (a terminal BREAK, an unpowered
  *                                   adapter); "FRAME[:LINE] HIGH" releases it.
+ *   LOGICAL_TTL_TCP=<port>          live console: listen on 127.0.0.1:<port>; bytes
+ *                                   decoded from CIA-B PA0 (as LOGICAL_TTL_LOG,
+ *                                   which may also be set) go to the connected
+ *                                   client (kept, up to 1 MB, while none is
+ *                                   connected); bytes from the client are queued
+ *                                   and driven onto POUT/ACK as LOGICAL_TTL_IN
+ *                                   bytes are (both may be set). One client at a
+ *                                   time; a new connection replaces the old one.
+ *                                   Keys are read every 4th raster line and start
+ *                                   on that line; connections accepted per frame
  *   LOGICAL_FAULT_ACK_LOW=1         the POUT/ACK line is held low from reset
  *                                   (overrides LOGICAL_TTL_IN; no FLAG edge)
  *   LOGICAL_FAULT_CIAA_TA_DEAD=1    CIA-A timer A never counts (E clock or CNT):

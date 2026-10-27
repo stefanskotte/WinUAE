@@ -12,6 +12,13 @@
 #include <string>
 #include <vector>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
 #include "options.h"
 #include "events.h"
 #include "custom.h"
@@ -43,6 +50,8 @@ static double ttl_t0;		/* start-bit falling edge */
 static int ttl_nsamp;
 static int ttl_bits[10];	/* start, d0..d7, stop (mid-bit samples) */
 static std::vector<double> ttl_edges;
+static bool ttl_decode;		/* LOGICAL_TTL_LOG or LOGICAL_TTL_TCP */
+static void tcp_out(uae_u8 b);
 
 static double cpu_now(void)
 {
@@ -68,6 +77,12 @@ static void ttl_finish(void)
 		if (!any || us > hi)
 			hi = us;
 		any = true;
+	}
+	tcp_out((uae_u8)byte);
+	if (!ttl_log) {
+		ttl_in_frame = false;
+		ttl_edges.clear();
+		return;
 	}
 	fputc(byte, ttl_log);
 	fflush(ttl_log);
@@ -95,7 +110,7 @@ static void ttl_advance(double t)
 
 void logical_ciab_pa_write(uae_u8 pra, uae_u8 dra)
 {
-	if (!ttl_log)
+	if (!ttl_decode)
 		return;
 	int level = (dra & 1) ? (pra & 1) : 1;
 	if (level == ttl_level)
@@ -114,11 +129,14 @@ void logical_ciab_pa_write(uae_u8 pra, uae_u8 dra)
 	}
 }
 
+static void tcp_poll(void);
+
 void logical_vsync(void)
 {
 	/* flush a final character whose stop bit has no following edge */
-	if (ttl_log && ttl_in_frame)
+	if (ttl_decode && ttl_in_frame)
 		ttl_advance(cpu_now());
+	tcp_poll();
 }
 
 /* ---- TTL encoder: LOGICAL_TTL_IN drives POUT (CIA-B PA1) + ACK (FLAG) ---- */
@@ -216,11 +234,13 @@ void logical_ciaa_icr_read(void)
 }
 
 static void pin_hsync(void);
+static void tcp_read(void);
 
 void logical_hsync(void)
 {
 	if (logical_paula_in)
 		pin_hsync();
+	tcp_read();
 	if (!rx_enabled || rx_stuck_low)
 		return;
 	rx_process(cpu_now());
@@ -461,6 +481,130 @@ static void pin_hsync(void)
 	}
 }
 
+/* ---- Live TCP console: LOGICAL_TTL_TCP ---- */
+
+static int tcp_listen = -1, tcp_client = -1;
+static std::vector<uae_u8> tcp_pending;	/* decoded bytes not yet sent */
+#define TCP_BACKLOG_MAX (1 << 20)
+
+static void tcp_flush(void)
+{
+	while (tcp_client >= 0 && !tcp_pending.empty()) {
+		ssize_t n = send(tcp_client, tcp_pending.data(), tcp_pending.size(), 0);
+		if (n > 0) {
+			tcp_pending.erase(tcp_pending.begin(), tcp_pending.begin() + n);
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+			break;
+		} else {
+			close(tcp_client);
+			tcp_client = -1;
+		}
+	}
+}
+
+/* A byte decoded from BUSY: to the client (kept while none is connected,
+ * up to 1 MB, so a client that connects late still sees the boot). */
+static void tcp_out(uae_u8 b)
+{
+	if (tcp_listen < 0)
+		return;
+	if (tcp_pending.size() < TCP_BACKLOG_MAX)
+		tcp_pending.push_back(b);
+	tcp_flush();
+}
+
+/* Bytes from the client: one burst, queued behind any pending one, sent
+ * from now on as LOGICAL_TTL_IN bytes are. */
+static void tcp_in(const uae_u8 *p, size_t n)
+{
+	rx_burst b;
+	b.frame = vsync_counter;
+	b.line = 0;
+	b.hold = -1;
+	b.bytes.assign(p, p + n);
+	size_t i = rx_next;
+	while (i < rx_bursts.size() && rx_bursts[i].frame <= vsync_counter)
+		i++;
+	rx_bursts.insert(rx_bursts.begin() + i, b);
+}
+
+static void tcp_nonblock(int fd)
+{
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+}
+
+/* Every 4th raster line (~0.26 ms): the client's keys. A key starts on the
+ * line it is read, so keys land at any point of the frame, as from a real
+ * terminal (polling once per frame would start every key at the frame top). */
+static void tcp_read(void)
+{
+	static int lines;
+	if (tcp_client < 0 || ++lines < 4)
+		return;
+	lines = 0;
+	uae_u8 buf[256];
+	for (;;) {
+		ssize_t n = recv(tcp_client, buf, sizeof buf, 0);
+		if (n > 0) {
+			tcp_in(buf, (size_t)n);
+			continue;
+		}
+		if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			close(tcp_client);
+			tcp_client = -1;
+		}
+		break;
+	}
+}
+
+/* Once per frame: accept a client (a new one replaces the old), send
+ * pending output. */
+static void tcp_poll(void)
+{
+	if (tcp_listen < 0)
+		return;
+	int fd = accept(tcp_listen, NULL, NULL);
+	if (fd >= 0) {
+		if (tcp_client >= 0)
+			close(tcp_client);
+		tcp_nonblock(fd);
+		tcp_client = fd;
+	}
+	tcp_flush();
+}
+
+static void tcp_open(const char *s)
+{
+	int port = atoi(s);
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (port <= 0 || port > 65535 || fd < 0) {
+		fprintf(stderr, "logical_hooks: bad LOGICAL_TTL_TCP=%s\n", s);
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	struct sockaddr_in a;
+	memset(&a, 0, sizeof a);
+	a.sin_family = AF_INET;
+	a.sin_port = htons((uint16_t)port);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 1) < 0) {
+		fprintf(stderr, "logical_hooks: LOGICAL_TTL_TCP: cannot listen on 127.0.0.1:%d\n", port);
+		close(fd);
+		return;
+	}
+	tcp_nonblock(fd);
+	tcp_listen = fd;
+	ttl_decode = true;
+	rx_enabled = true;
+}
+
 /* ---- LED log ---- */
 
 void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb)
@@ -531,6 +675,7 @@ static void logical_hooks_init(void)
 		ttl_log = open_log(s);
 		if (ttl_log)
 			ttl_timing = open_log((std::string(s) + ".timing").c_str());
+		ttl_decode = ttl_log != NULL;
 	}
 	if ((s = getenv("LOGICAL_LED_LOG")) && *s)
 		led_log = open_log(s);
@@ -556,6 +701,8 @@ static void logical_hooks_init(void)
 		paula_dead = true;
 	if ((s = getenv("LOGICAL_TTL_IN")) && *s)
 		rx_load(s);
+	if ((s = getenv("LOGICAL_TTL_TCP")) && *s)
+		tcp_open(s);
 	if ((s = getenv("LOGICAL_FAULT_CIAA_TA_DEAD")) && atoi(s))
 		logical_ciaa_ta_dead = true;
 	if ((s = getenv("LOGICAL_FAULT_CIA_DEAD")) && atoi(s))
