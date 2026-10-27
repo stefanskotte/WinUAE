@@ -7192,7 +7192,7 @@ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool i
 	case 0x014: v = POT1DAT(); break;
 	case 0x016: v = POTGOR(); break;
 #ifdef SERIAL_PORT
-	case 0x018: v = logical_serdatr(SERDATR()); break;
+	case 0x018: v = logical_paula_in ? logical_paula_serdatr() : logical_serdatr(SERDATR()); break;
 #else
 	case 0x018: v = logical_serdatr(0x3000) /* no data */; break;
 #endif

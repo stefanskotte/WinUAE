@@ -20,6 +20,8 @@
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
 bool logical_ciaa_ta_dead = false;
+bool logical_cia_dead = false;
+bool logical_paula_in = false;
 int logical_chip_stuck_bit = -1;
 
 static int chip_stuck_val;
@@ -213,8 +215,12 @@ void logical_ciaa_icr_read(void)
 		rx_process(cpu_now());
 }
 
+static void pin_hsync(void);
+
 void logical_hsync(void)
 {
+	if (logical_paula_in)
+		pin_hsync();
 	if (!rx_enabled || rx_stuck_low)
 		return;
 	rx_process(cpu_now());
@@ -227,12 +233,20 @@ void logical_hsync(void)
 	}
 }
 
+static bool load_bursts(const char *path, std::vector<rx_burst> &out, bool holds);
+
 static void rx_load(const char *path)
+{
+	if (load_bursts(path, rx_bursts, true))
+		rx_enabled = true;
+}
+
+static bool load_bursts(const char *path, std::vector<rx_burst> &out, bool holds)
 {
 	FILE *f = fopen(path, "r");
 	if (!f) {
 		fprintf(stderr, "logical_hooks: cannot open %s\n", path);
-		return;
+		return false;
 	}
 	char buf[4096];
 	int n = 0;
@@ -262,9 +276,9 @@ static void rx_load(const char *path)
 		}
 		while (*p == ' ' || *p == '\t')
 			p++;
-		if (!strncmp(p, "LOW", 3) || !strncmp(p, "HIGH", 4)) {
+		if (holds && (!strncmp(p, "LOW", 3) || !strncmp(p, "HIGH", 4))) {
 			b.hold = p[0] == 'L' ? 0 : 1;
-			rx_bursts.push_back(b);
+			out.push_back(b);
 			continue;
 		}
 		int hi = -1;
@@ -286,10 +300,82 @@ static void rx_load(const char *path)
 			}
 		}
 		if (!b.bytes.empty())
-			rx_bursts.push_back(b);
+			out.push_back(b);
 	}
 	fclose(f);
-	rx_enabled = true;
+	return true;
+}
+
+/* ---- Paula RXD encoder: LOGICAL_PAULA_IN ---- */
+
+static std::vector<rx_burst> pin_bursts;
+static size_t pin_next;			/* next burst to start */
+static size_t pin_cur;			/* the burst being received */
+static bool pin_active;
+static double pin_t0;			/* start of the current burst (CPU clocks) */
+static size_t pin_pos;			/* next byte of the current burst */
+static uae_u16 pin_data = 0x0100;	/* receive buffer (stop bit in bit 8) */
+static bool pin_ovrun;
+static unsigned pin_overruns;
+
+static void pin_deliver(uae_u8 b)
+{
+	if (intreq & 0x0800) {
+		pin_ovrun = true;
+		pin_overruns++;
+		fprintf(stderr, "logical_hooks: PAULA_IN overrun (%u): $%02x replaces $%02x, frame %u\n",
+			pin_overruns, b, pin_data & 0xff, (unsigned)vsync_counter);
+	} else {
+		pin_ovrun = false;
+	}
+	pin_data = 0x0100 | b;
+	INTREQ_INT(11, 0);
+}
+
+static void pin_start(size_t i, double t0)
+{
+	pin_cur = i;
+	pin_t0 = t0;
+	pin_pos = 0;
+	pin_active = true;
+}
+
+/* Land every byte whose stop bit has ended by time t. */
+static void pin_process(double t)
+{
+	while (pin_active) {
+		double te = pin_t0 + (pin_pos + 1) * 10 * ttl_bit;
+		if (te > t)
+			break;
+		pin_deliver(pin_bursts[pin_cur].bytes[pin_pos]);
+		if (++pin_pos < pin_bursts[pin_cur].bytes.size())
+			continue;
+		pin_active = false;	/* burst done; a late next one follows on */
+		if (pin_next < pin_bursts.size() && pin_bursts[pin_next].frame < vsync_counter)
+			pin_start(pin_next++, te);
+	}
+}
+
+uae_u16 logical_paula_serdatr(void)
+{
+	pin_process(cpu_now());
+	uae_u16 v = (pin_data & 0x03ff) | 0x3000 | 0x0800;	/* TBE, TSRE, RXD idle high */
+	if (intreq & 0x0800) {
+		v |= 0x4000;
+		if (pin_ovrun)
+			v |= 0x8000;
+	}
+	return logical_serdatr(v);
+}
+
+static void pin_hsync(void)
+{
+	pin_process(cpu_now());
+	if (!pin_active && pin_next < pin_bursts.size()) {
+		const rx_burst &b = pin_bursts[pin_next];
+		if (b.frame < vsync_counter || (b.frame == vsync_counter && vpos >= b.line))
+			pin_start(pin_next++, cpu_now());
+	}
 }
 
 /* ---- LED log ---- */
@@ -389,6 +475,10 @@ static void logical_hooks_init(void)
 		rx_load(s);
 	if ((s = getenv("LOGICAL_FAULT_CIAA_TA_DEAD")) && atoi(s))
 		logical_ciaa_ta_dead = true;
+	if ((s = getenv("LOGICAL_FAULT_CIA_DEAD")) && atoi(s))
+		logical_cia_dead = true;
+	if ((s = getenv("LOGICAL_PAULA_IN")) && *s)
+		logical_paula_in = load_bursts(s, pin_bursts, false);
 	if ((s = getenv("LOGICAL_FAULT_ACK_LOW")) && atoi(s)) {
 		rx_enabled = true;
 		rx_stuck_low = true;

@@ -1902,6 +1902,9 @@ static uae_u8 ReadCIAA(uae_u32 addr, uae_u32 *flags)
 	uae_u32 tmp;
 	int reg = addr & 15;
 
+	if (logical_cia_dead)
+		return 0xff;
+
 	compute_passed_time();
 	if (reg == 13)
 		logical_ciaa_icr_read();
@@ -2021,6 +2024,9 @@ static uae_u8 ReadCIAB(uae_u32 addr, uae_u32 *flags)
 	uae_u32 tmp;
 	int reg = addr & 15;
 
+	if (logical_cia_dead)
+		return 0xff;
+
 #if CIAB_DEBUG_R > 0
 	if (CIAB_DEBUG_R > 1 || (munge24 (M68K_GETPC) & 0xFFF80000) != 0xF80000) {
 		if ((addr >= 8 && addr <= 10) || CIAB_DEBUG_R > 1)
@@ -2114,6 +2120,9 @@ static void WriteCIAA(uae_u16 addr, uae_u8 val, uae_u32 *flags)
 {
 	struct CIA *c = &cia[0];
 	int reg = addr & 15;
+
+	if (logical_cia_dead)
+		return;
 
 #if CIAA_DEBUG_W > 0
 	write_log(_T("W_CIAA: bfe%x01 %02X %08X\n"), reg, val, M68K_GETPC);
@@ -2265,6 +2274,9 @@ static void WriteCIAB(uae_u16 addr, uae_u8 val, uae_u32 *flags)
 {
 	struct CIA *c = &cia[1];
 	int reg = addr & 15;
+
+	if (logical_cia_dead)
+		return;
 
 #if CIAB_DEBUG_W > 0
 	if (((addr >= 8 && addr <= 10) || addr == 15) || CIAB_DEBUG_W > 1)

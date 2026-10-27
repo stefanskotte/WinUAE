@@ -33,6 +33,20 @@
  *   LOGICAL_FAULT_CIAA_TA_DEAD=1    CIA-A timer A never counts (E clock or CNT):
  *                                   its counter keeps the loaded value, it never
  *                                   underflows (no ICR TA flag, no one-shot stop)
+ *   LOGICAL_FAULT_CIA_DEAD=1        CIA-A and CIA-B are dead: every register reads
+ *                                   $FF, writes are ignored (so the overlay stays
+ *                                   on, no CIA interrupt is ever enabled)
+ *   LOGICAL_PAULA_IN=<path>         Paula RXD encoder: same file format as
+ *                                   LOGICAL_TTL_IN (no LOW/HIGH), bytes received
+ *                                   by Paula at 9600 8N1 (each lands 10 bit times
+ *                                   after its start). With it, SERDATR is modelled
+ *                                   as on a real Paula: RBF = INTREQ bit 11 (a read
+ *                                   changes nothing; clearing INTREQ RBF takes the
+ *                                   byte), OVRUN when a byte lands while RBF is
+ *                                   still set (the new byte replaces the old one;
+ *                                   "logical_hooks: PAULA_IN overrun" on stderr),
+ *                                   TBE/TSRE always set; the TCP serial port then
+ *                                   receives nothing
  *
  * With no variables set every hook is a no-op.
  */
@@ -43,6 +57,9 @@
 
 extern uae_u32 logical_chip_alias_mask;	/* ANDed into chip addresses */
 extern bool logical_ciaa_ta_dead;		/* LOGICAL_FAULT_CIAA_TA_DEAD */
+extern bool logical_cia_dead;			/* LOGICAL_FAULT_CIA_DEAD */
+extern bool logical_paula_in;			/* LOGICAL_PAULA_IN set */
+uae_u16 logical_paula_serdatr(void);		/* SERDATR with LOGICAL_PAULA_IN */
 static inline bool logical_ciaa_ta_dead_num(int num)	/* num: 0 = CIA-A */
 {
 	return num == 0 && logical_ciaa_ta_dead;
