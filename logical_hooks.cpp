@@ -37,6 +37,39 @@ static bool beam_latched[2];
 static uae_u16 beam_value[2];
 static FILE *led_log, *ttl_log, *ttl_timing;
 
+/* ---- frame base: every frame the hooks read or write counts from the reset ----
+ *
+ * Frame numbers in LOGICAL_TTL_IN / LOGICAL_PAULA_IN schedules, in the TTL
+ * timing log, the LED log and the stderr diagnostics are VBlank frames since
+ * the run's first hard reset (frame 0 starts there, beam at line 0).
+ *
+ * The hooks keep their own counter instead of reading vsync_counter, because
+ * WinUAE zeroes vsync_counter in every custom_reset(), and that includes the
+ * 68k RESET instruction (cpureset() -> custom_reset_cpu(false, false) in
+ * cycle-exact mode), which resets peripherals only: it must not move a key
+ * schedule. So:
+ *  - the first hard reset of the run anchors frame 0;
+ *  - a soft reset (RESET instruction) never re-anchors;
+ *  - a later hard reset (only a user/GUI reset can cause one; no test does)
+ *    does not re-anchor either: a run is one timeline, so schedules and logs
+ *    stay monotonic and the tests' ttl_until() cuts stay valid. A later hard
+ *    reset rewinds WinUAE's cycle counter, so a character or burst in flight
+ *    at that moment is dropped (see logical_reset()).
+ * Every reset is reported on stderr with the frame and line it happened at.
+ *
+ * The CPU itself starts 0-32767 colour clocks after a hard reset (WinUAE's
+ * "random delay before CPU starts", newcpu.cpp), from uaerand(): seeded from
+ * the wall clock unless the config sets rndseed. That delay, not the reset
+ * frame, is what made identical runs differ; test/a1200.uae fixes rndseed.
+ * The delay is reported on stderr too (logical_cpu_start()). */
+static uae_u32 lh_frames;		/* VBlank frames since the anchor */
+static bool lh_anchored;
+
+static inline unsigned lh_frame(void)
+{
+	return lh_frames;
+}
+
 /* ---- TTL decoder: 9600 8N1 on CIA-B PA0, timestamps in CPU clocks ---- */
 
 /* A1200: 68EC020 clock = 4 x colour clock; get_cycles() counts CYCLE_UNIT per
@@ -88,7 +121,7 @@ static void ttl_finish(void)
 	fflush(ttl_log);
 	if (ttl_timing) {
 		fprintf(ttl_timing, "%.2f %.2f framing_ok=%d frame=%u\n", lo, hi, framing_ok,
-			(unsigned)vsync_counter);
+			lh_frame());
 		fflush(ttl_timing);
 	}
 	ttl_in_frame = false;
@@ -131,8 +164,38 @@ void logical_ciab_pa_write(uae_u8 pra, uae_u8 dra)
 
 static void tcp_poll(void);
 
+static bool hooks_active(void);
+static void rx_drop_in_flight(void);
+
+void logical_reset(bool hardreset)
+{
+	unsigned f = lh_frame();
+	int line = vpos;
+	if (hardreset && !lh_anchored) {
+		lh_anchored = true;
+		lh_frames = 0;
+		if (hooks_active())
+			fprintf(stderr, "logical_hooks: hard reset at emulator frame %u line %d: frame 0 from here\n",
+				f, line);
+		return;
+	}
+	if (hooks_active())
+		fprintf(stderr, "logical_hooks: %s reset at frame %u line %d (frame base kept)\n",
+			hardreset ? "hard" : "soft (RESET instruction)", f, line);
+	if (hardreset)
+		rx_drop_in_flight();
+}
+
+void logical_cpu_start(int delay_cck)
+{
+	if (hooks_active())
+		fprintf(stderr, "logical_hooks: CPU starts %d colour clocks after the reset (frame %u line %d)\n",
+			delay_cck, lh_frame(), vpos);
+}
+
 void logical_vsync(void)
 {
+	lh_frames++;
 	/* flush a final character whose stop bit has no following edge */
 	if (ttl_decode && ttl_in_frame)
 		ttl_advance(cpu_now());
@@ -199,7 +262,7 @@ static void rx_process(double t)
 			continue;
 		rx_active = false;	/* burst done; a late next one follows on */
 		while (!rx_active && rx_next < rx_bursts.size() &&
-		       rx_bursts[rx_next].frame < vsync_counter)
+		       rx_bursts[rx_next].frame < lh_frame())
 			rx_begin(rx_next++, tb);
 	}
 }
@@ -246,9 +309,9 @@ void logical_hsync(void)
 	rx_process(cpu_now());
 	if (!rx_active && rx_next < rx_bursts.size()) {
 		const rx_burst &b = rx_bursts[rx_next];
-		/* hsync runs before vsync_counter++ on the frame's first line, so
-		 * frame F line L is reached when vsync_counter == F and vpos >= L */
-		if (b.frame < vsync_counter || (b.frame == vsync_counter && vpos >= b.line))
+		/* hsync runs before the frame count++ on the frame's first line, so
+		 * frame F line L is reached when lh_frame() == F and vpos >= L */
+		if (b.frame < lh_frame() || (b.frame == lh_frame() && vpos >= b.line))
 			rx_begin(rx_next++, cpu_now());	/* a LOW/HIGH line: the next one */
 	}
 }
@@ -362,7 +425,7 @@ static void pin_land(uae_u8 b, const char *src)
 		pin_ovrun = true;
 		pin_overruns++;
 		fprintf(stderr, "logical_hooks: %s overrun (%u): $%02x replaces $%02x, frame %u\n",
-			src, pin_overruns, b, pin_data & 0xff, (unsigned)vsync_counter);
+			src, pin_overruns, b, pin_data & 0xff, lh_frame());
 	} else {
 		pin_ovrun = false;
 	}
@@ -377,7 +440,7 @@ static void pin_deliver(uae_u8 b)
 	if (!ser_at_9600()) {
 		pin_wrongrate++;
 		fprintf(stderr, "logical_hooks: PAULA_IN at SERPER $%04x (%u): $%02x lost, frame %u\n",
-			serper, pin_wrongrate, b, (unsigned)vsync_counter);
+			serper, pin_wrongrate, b, lh_frame());
 		return;
 	}
 	pin_land(b, "PAULA_IN");
@@ -447,7 +510,7 @@ static void pin_process(double t)
 		if (++pin_pos < pin_bursts[pin_cur].bytes.size())
 			continue;
 		pin_active = false;	/* burst done; a late next one follows on */
-		if (pin_next < pin_bursts.size() && pin_bursts[pin_next].frame < vsync_counter)
+		if (pin_next < pin_bursts.size() && pin_bursts[pin_next].frame < lh_frame())
 			pin_start(pin_next++, te);
 	}
 }
@@ -476,7 +539,7 @@ static void pin_hsync(void)
 	loop_process(cpu_now());
 	if (!pin_active && pin_next < pin_bursts.size()) {
 		const rx_burst &b = pin_bursts[pin_next];
-		if (b.frame < vsync_counter || (b.frame == vsync_counter && vpos >= b.line))
+		if (b.frame < lh_frame() || (b.frame == lh_frame() && vpos >= b.line))
 			pin_start(pin_next++, cpu_now());
 	}
 }
@@ -518,12 +581,12 @@ static void tcp_out(uae_u8 b)
 static void tcp_in(const uae_u8 *p, size_t n)
 {
 	rx_burst b;
-	b.frame = vsync_counter;
+	b.frame = lh_frame();
 	b.line = 0;
 	b.hold = -1;
 	b.bytes.assign(p, p + n);
 	size_t i = rx_next;
-	while (i < rx_bursts.size() && rx_bursts[i].frame <= vsync_counter)
+	while (i < rx_bursts.size() && rx_bursts[i].frame <= lh_frame())
 		i++;
 	rx_bursts.insert(rx_bursts.begin() + i, b);
 }
@@ -611,7 +674,7 @@ void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb)
 {
 	if (!led_log || drb != 0xff)
 		return;
-	fprintf(led_log, "%u %02x\n", (unsigned)vsync_counter, prb);
+	fprintf(led_log, "%u %02x\n", lh_frame(), prb);
 	fflush(led_log);
 }
 
@@ -652,6 +715,26 @@ uae_u16 logical_serdatr(uae_u16 v)
 bool logical_serdat_blocked(void)
 {
 	return paula_dead;
+}
+
+/* Any hook that logs or schedules by frame is on. */
+static bool hooks_active(void)
+{
+	return ttl_decode || rx_enabled || logical_paula_in || led_log;
+}
+
+/* A later hard reset rewinds the cycle counter (newcpu.cpp set_cycles): the
+ * CPU-clock timestamps of a character, burst or looped byte in flight mean
+ * nothing after it, so drop them. Bursts not yet started keep their frames. */
+static void rx_drop_in_flight(void)
+{
+	ttl_in_frame = false;
+	ttl_edges.clear();
+	rx_active = false;
+	pin_active = false;
+	loop_q.clear();
+	tx_buf_full = false;
+	tx_shift_end = 0;
 }
 
 /* ---- configuration (once, at emulator start) ---- */

@@ -7,7 +7,7 @@
  *   LOGICAL_TTL_LOG=<path>          decode CIA-B PA0 bit-bang serial (9600 8N1)
  *                                   into <path>; per-char timing in <path>.timing
  *                                   ("bit_us_min bit_us_max framing_ok=N frame=F",
- *                                   F = vsync_counter when the character ended)
+ *                                   F = frame when the character ended)
  *   LOGICAL_LED_LOG=<path>          log CIA-A PRB writes (DDRB=$FF) as
  *                                   "<frame> <hex byte>"
  *   LOGICAL_FAULT_CHIP_STUCK=b:v    chip RAM data bus bit b (0-31) reads as v
@@ -19,7 +19,7 @@
  *                                   ACK (CIA-A FLAG, falling edges) - one line,
  *                                   as a cable with pins 10 and 12 tied - as
  *                                   9600 8N1. File lines: "FRAME[:LINE] HEX..."
- *                                   = from VBlank frame FRAME (vsync_counter),
+ *                                   = from VBlank frame FRAME (since the reset),
  *                                   raster line LINE (default 0), send those
  *                                   bytes back to back. HEX = byte pairs, with or
  *                                   without spaces; '#' starts a comment. A line
@@ -72,6 +72,15 @@
  *                                   SERDATR model (both may be set); its overruns
  *                                   are logged as "PAULA_LOOPBACK overrun"
  *
+ * Frames: every FRAME above (schedules, frame= in the timing log, the LED
+ * log, stderr messages) counts VBlank frames from the run's first hard reset,
+ * not WinUAE's vsync_counter (which a 68k RESET instruction also zeroes).
+ * Soft resets and later hard resets keep that base; each reset and the CPU's
+ * start delay after the hard reset are reported on stderr while any of
+ * LOGICAL_TTL_LOG/TTL_IN/TTL_TCP/LED_LOG/PAULA_IN/PAULA_LOOPBACK is set.
+ * The CPU start delay is random (0-32767 colour clocks) unless the config
+ * sets rndseed: set it for reproducible runs.
+ *
  * With no variables set every hook is a no-op.
  */
 #ifndef UAE_LOGICAL_HOOKS_H
@@ -116,5 +125,7 @@ uae_u8 logical_ciab_pa_read(uae_u8 v, uae_u8 dra);	/* CIA-B PRA read value */
 void logical_ciaa_icr_read(void);			/* before a CIA-A ICR read */
 void logical_hsync(void);				/* once per raster line */
 bool logical_serdat_blocked(void);
+void logical_reset(bool hardreset);			/* start of custom_reset() */
+void logical_cpu_start(int delay_cck);			/* CPU starts after a hard reset */
 
 #endif /* UAE_LOGICAL_HOOKS_H */

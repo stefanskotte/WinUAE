@@ -26,6 +26,7 @@
 #include "memory.h"
 #include "custom.h"
 #include "newcpu.h"
+#include "logical_hooks.h"
 #include "cpummu.h"
 #include "cpummu030.h"
 #include "cputbl.h"
@@ -6875,11 +6876,13 @@ void m68k_go (int may_quit)
 			write_log("rndseed = %08x (%u)\n", s, s);
 			// add random delay before CPU starts
 			int t = uaerand() & 0x7fff;
+			int delay = t;
 			while (t > 255) {
 				x_do_cycles(255 * CYCLE_UNIT);
 				t -= 255;
 			}
 			x_do_cycles(t * CYCLE_UNIT);
+			logical_cpu_start(delay);
 		}
 
 		hardboot = 0;

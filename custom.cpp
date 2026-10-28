@@ -6684,6 +6684,7 @@ void custom_reset(bool hardreset, bool keyboardreset)
 		initial_frame = true;
 	}
 
+	logical_reset(hardreset);
 	target_reset();
 	devices_reset(hardreset);
 	write_log(_T("Reset at %08X. Chipset mask = %08X\n"), M68K_GETPC, currprefs.chipset_mask);
