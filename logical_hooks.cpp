@@ -30,6 +30,7 @@ bool logical_ciaa_ta_dead = false;
 bool logical_cia_dead = false;
 bool logical_paula_in = false;
 int logical_chip_stuck_bit = -1;
+bool logical_romport = false;
 
 static int chip_stuck_val;
 static bool beam_freeze, paula_dead;
@@ -678,6 +679,32 @@ void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb)
 	fflush(led_log);
 }
 
+/* ---- ROM port console decoder: LOGICAL_ROMPORT_LOG ---- */
+
+#define ROMPORT_WIN	0x7D000		/* $FFD000 - $F80000 (L21_ROMPORT) */
+#define ROMPORT_SIZE	0x800
+#define ROMPORT_DATA	256		/* first data slot ($FFD400) */
+
+static FILE *romport_log;
+static bool romport_armed;
+
+void logical_romport_read(uae_u32 ofs)
+{
+	ofs &= ~3u;	/* the 32-bit EPROM pair sees the longword address */
+	if (ofs - ROMPORT_WIN >= ROMPORT_SIZE)
+		return;
+	uae_u32 slot = (ofs - ROMPORT_WIN) >> 2;
+	if (slot == 0) {
+		romport_armed = true;
+		return;
+	}
+	if (romport_armed && slot >= ROMPORT_DATA) {
+		fputc(slot - ROMPORT_DATA, romport_log);
+		fflush(romport_log);
+	}
+	romport_armed = false;
+}
+
 /* ---- faults ---- */
 
 uae_u32 logical_chip_stuck(uaecptr addr, uae_u32 v, int size)
@@ -795,6 +822,10 @@ static void logical_hooks_init(void)
 	if ((s = getenv("LOGICAL_PAULA_LOOPBACK")) && atoi(s)) {
 		loop_on = true;
 		logical_paula_in = true;	/* the modelled SERDATR */
+	}
+	if ((s = getenv("LOGICAL_ROMPORT_LOG")) && *s) {
+		romport_log = open_log(s);
+		logical_romport = romport_log != NULL;
 	}
 	if ((s = getenv("LOGICAL_FAULT_ACK_LOW")) && atoi(s)) {
 		rx_enabled = true;

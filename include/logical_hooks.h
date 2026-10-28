@@ -71,6 +71,19 @@
  *                                   while shifting). Uses the LOGICAL_PAULA_IN
  *                                   SERDATR model (both may be set); its overruns
  *                                   are logged as "PAULA_LOOPBACK overrun"
+ *   LOGICAL_ROMPORT_LOG=<path>      ROM port console decoder (the ROM-socket
+ *                                   board, output half): watches Kickstart ROM
+ *                                   reads as the EPROM pair's address lines see
+ *                                   them (longword address, A2 up) in the 2 KB
+ *                                   window at $FFD000. A read of slot 0 ($FFD000)
+ *                                   arms; the next window read, if it is a data
+ *                                   slot ($FFD400 + 4 * byte), writes that byte
+ *                                   to <path>. Any other window read disarms;
+ *                                   reads outside the window are ignored (code
+ *                                   fetches between the two reads). An ascending
+ *                                   scan of the ROM (Logica's checksum) arms at
+ *                                   slot 0 and slot 1 disarms: it sends no byte
+ * *                                   (logica21/hooks.i L21_ROMPORT)
  *
  * Frames: every FRAME above (schedules, frame= in the timing log, the LED
  * log, stderr messages) counts VBlank frames from the run's first hard reset,
@@ -127,5 +140,14 @@ void logical_hsync(void);				/* once per raster line */
 bool logical_serdat_blocked(void);
 void logical_reset(bool hardreset);			/* start of custom_reset() */
 void logical_cpu_start(int delay_cck);			/* CPU starts after a hard reset */
+
+extern bool logical_romport;				/* LOGICAL_ROMPORT_LOG set */
+void logical_romport_read(uae_u32 ofs);
+/* A Kickstart ROM read at offset ofs (address & kickmem mask). */
+static inline void logical_rom_read(uae_u32 ofs)
+{
+	if (logical_romport)
+		logical_romport_read(ofs);
+}
 
 #endif /* UAE_LOGICAL_HOOKS_H */

@@ -1114,6 +1114,7 @@ static uae_u32 REGPARAM2 kickmem_lget(uaecptr addr)
 		}
 	} else {
 		addr &= kickmem_bank.mask;
+		logical_rom_read(addr);
 		p = (uae_u32*)(kickmem_bank.baseaddr + addr);
 	}
 	uae_u32 m = do_get_mem_long(p);
@@ -1138,6 +1139,7 @@ static uae_u32 REGPARAM2 kickmem_wget(uaecptr addr)
 		}
 	} else {
 		addr &= kickmem_bank.mask;
+		logical_rom_read(addr);
 		p = (uae_u16*)(kickmem_bank.baseaddr + addr);
 	}
 	uae_u16 m = do_get_mem_word(p);
@@ -1162,6 +1164,7 @@ static uae_u32 REGPARAM2 kickmem_bget(uaecptr addr)
 		}
 	} else {
 		addr &= kickmem_bank.mask;
+		logical_rom_read(addr);
 		p = (uae_u8*)(kickmem_bank.baseaddr + addr);
 	}
 	uae_u8 m = *p;
@@ -2233,6 +2236,8 @@ static void set_direct_memory(addrbank *ab)
 	if (currprefs.cpu_memory_cycle_exact && currprefs.cpu_model < 68020) {
 		return;
 	}
+	if (ab == &kickmem_bank && logical_romport)
+		return;	/* the ROM port decoder sees every ROM read */
 	ab->baseaddr_direct_r = ab->baseaddr;
 	if (!(ab->flags & ABFLAG_ROM))
 		ab->baseaddr_direct_w = ab->baseaddr;
