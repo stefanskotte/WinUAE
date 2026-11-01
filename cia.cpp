@@ -1468,6 +1468,7 @@ static void bfe001_change(void)
 {
 	uae_u8 v = cia[0].pra;
 	v |= ~cia[0].dra; /* output is high when pin's direction is input */
+	logical_ciaa_pra_out(v);
 	check_led();
 	if (currprefs.cs_ciaoverlay && (v & 1) != oldovl) {
 		oldovl = v & 1;

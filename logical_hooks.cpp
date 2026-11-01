@@ -36,7 +36,7 @@ static int chip_stuck_val;
 static bool beam_freeze, paula_dead;
 static bool beam_latched[2];
 static uae_u16 beam_value[2];
-static FILE *led_log, *ttl_log, *ttl_timing;
+static FILE *led_log, *ttl_log, *ttl_timing, *pwrled_log;
 
 /* ---- frame base: every frame the hooks read or write counts from the reset ----
  *
@@ -679,6 +679,18 @@ void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb)
 	fflush(led_log);
 }
 
+/* Power LED: v = CIA-A port A as seen on the pins (inputs read high). */
+void logical_ciaa_pra_out(uae_u8 v)
+{
+	static int last = -1;
+	int on = !(v & 2);
+	if (!pwrled_log || on == last)
+		return;
+	last = on;
+	fprintf(pwrled_log, "%u %s\n", lh_frame(), on ? "on" : "off");
+	fflush(pwrled_log);
+}
+
 /* ---- ROM port console decoder: LOGICAL_ROMPORT_LOG ---- */
 
 #define ROMPORT_WIN	0x7D000		/* $FFD000 - $F80000 (L21_ROMPORT) */
@@ -747,7 +759,7 @@ bool logical_serdat_blocked(void)
 /* Any hook that logs or schedules by frame is on. */
 static bool hooks_active(void)
 {
-	return ttl_decode || rx_enabled || logical_paula_in || led_log;
+	return ttl_decode || rx_enabled || logical_paula_in || led_log || pwrled_log;
 }
 
 /* A later hard reset rewinds the cycle counter (newcpu.cpp set_cycles): the
@@ -787,6 +799,8 @@ static void logical_hooks_init(void)
 			ttl_timing = open_log((std::string(s) + ".timing").c_str());
 		ttl_decode = ttl_log != NULL;
 	}
+	if ((s = getenv("LOGICAL_PWRLED_LOG")) && *s)
+		pwrled_log = open_log(s);
 	if ((s = getenv("LOGICAL_LED_LOG")) && *s)
 		led_log = open_log(s);
 	if ((s = getenv("LOGICAL_FAULT_CHIP_STUCK")) && *s) {

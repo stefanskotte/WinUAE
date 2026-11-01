@@ -8,6 +8,8 @@
  *                                   into <path>; per-char timing in <path>.timing
  *                                   ("bit_us_min bit_us_max framing_ok=N frame=F",
  *                                   F = frame when the character ended)
+ *   LOGICAL_PWRLED_LOG=<path>       log the power LED (CIA-A PA1, active
+ *                                   low) when it changes: "<frame> on|off"
  *   LOGICAL_LED_LOG=<path>          log CIA-A PRB writes (DDRB=$FF) as
  *                                   "<frame> <hex byte>"
  *   LOGICAL_FAULT_CHIP_STUCK=b:v    chip RAM data bus bit b (0-31) reads as v
@@ -130,6 +132,7 @@ static inline uae_u32 logical_chip_read(uaecptr addr, uae_u32 v, int size)
 }
 
 void logical_ciab_pa_write(uae_u8 pra, uae_u8 dra);	/* after CIA-B PRA/DDRA write */
+void logical_ciaa_pra_out(uae_u8 v);
 void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb);	/* after CIA-A PRB write */
 void logical_vsync(void);				/* once per frame */
 uae_u16 logical_beam_read(int reg, uae_u16 v);		/* reg 0 = VPOSR, 1 = VHPOSR */
