@@ -23,6 +23,8 @@
 #include "events.h"
 #include "custom.h"
 #include "cia.h"
+#include "memory.h"
+#include "newcpu.h"
 #include "logical_hooks.h"
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
@@ -786,6 +788,25 @@ static FILE *open_log(const char *path)
 	return f;
 }
 
+/* LOGICAL_FAULT_FAST_GLITCH=addr:mask[:pc] (hex): a CPU data read (long or
+ * word, memory_get_long/word) of the long at addr returns its value xor mask
+ * (a word read gets its half). With pc, only reads by the instruction at pc:
+ * a one-off glitch that a second read by other code does not see. */
+bool logical_glitch_on;
+static uae_u32 glitch_addr, glitch_mask, glitch_pc;
+static bool glitch_any_pc;
+
+uae_u32 logical_glitch_read(uaecptr addr, uae_u32 v, int size)
+{
+	if ((addr & ~3u) != glitch_addr || (addr & (size - 1)))
+		return v;
+	if (!glitch_any_pc && regs.instruction_pc != glitch_pc)
+		return v;
+	if (size == 4)
+		return v ^ glitch_mask;
+	return v ^ ((addr & 2 ? glitch_mask : glitch_mask >> 16) & 0xffff);
+}
+
 static void logical_hooks_init(void)
 {
 	const char *s;
@@ -810,6 +831,19 @@ static void logical_hooks_init(void)
 			chip_stuck_val = v;
 		} else {
 			fprintf(stderr, "logical_hooks: bad LOGICAL_FAULT_CHIP_STUCK=%s\n", s);
+		}
+	}
+	if ((s = getenv("LOGICAL_FAULT_FAST_GLITCH")) && *s) {
+		unsigned a, m, pc;
+		int n = sscanf(s, "%x:%x:%x", &a, &m, &pc);
+		if (n >= 2 && !(a & 3) && m) {
+			glitch_addr = a;
+			glitch_mask = m;
+			glitch_pc = n == 3 ? pc : 0;
+			glitch_any_pc = n == 2;
+			logical_glitch_on = true;
+		} else {
+			fprintf(stderr, "logical_hooks: bad LOGICAL_FAULT_FAST_GLITCH=%s\n", s);
 		}
 	}
 	if ((s = getenv("LOGICAL_FAULT_CHIP_ALIAS")) && *s) {

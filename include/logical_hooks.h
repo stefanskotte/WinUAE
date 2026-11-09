@@ -113,6 +113,8 @@ static inline bool logical_ciaa_ta_dead_num(int num)	/* num: 0 = CIA-A */
 {
 	return num == 0 && logical_ciaa_ta_dead;
 }
+extern bool logical_glitch_on;		/* LOGICAL_FAULT_FAST_GLITCH set */
+uae_u32 logical_glitch_read(uaecptr addr, uae_u32 v, int size);
 extern int logical_chip_stuck_bit;	/* -1 = no stuck-bit fault */
 
 uae_u32 logical_chip_stuck(uaecptr addr, uae_u32 v, int size);

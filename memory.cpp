@@ -4265,7 +4265,7 @@ uae_u32 memory_get_wordi(uaecptr addr)
 		return do_get_mem_word((uae_u16*)m);
 	}
 }
-uae_u32 memory_get_long(uaecptr addr)
+static uae_u32 memory_get_long_raw(uaecptr addr)
 {
 	addrbank *ab = &get_mem_bank(addr);
 	if (!ab->baseaddr_direct_r) {
@@ -4278,7 +4278,7 @@ uae_u32 memory_get_long(uaecptr addr)
 		return do_get_mem_long((uae_u32*)m);
 	}
 }
-uae_u32 memory_get_word(uaecptr addr)
+static uae_u32 memory_get_word_raw(uaecptr addr)
 {
 	addrbank *ab = &get_mem_bank(addr);
 	if (!ab->baseaddr_direct_r) {
@@ -4290,6 +4290,16 @@ uae_u32 memory_get_word(uaecptr addr)
 		m = ab->baseaddr_direct_r + addr;
 		return do_get_mem_word((uae_u16*)m);
 	}
+}
+uae_u32 memory_get_long(uaecptr addr)
+{
+	uae_u32 v = memory_get_long_raw(addr);
+	return logical_glitch_on ? logical_glitch_read(addr, v, 4) : v;
+}
+uae_u32 memory_get_word(uaecptr addr)
+{
+	uae_u32 v = memory_get_word_raw(addr);
+	return logical_glitch_on ? logical_glitch_read(addr, v, 2) : v;
 }
 uae_u32 memory_get_byte(uaecptr addr)
 {
