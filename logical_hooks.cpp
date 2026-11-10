@@ -26,6 +26,7 @@
 #include "memory.h"
 #include "newcpu.h"
 #include "logical_hooks.h"
+#include "inputdevice.h"
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
 bool logical_ciaa_ta_dead = false;
@@ -196,9 +197,56 @@ void logical_cpu_start(int delay_cck)
 			delay_cck, lh_frame(), vpos);
 }
 
+/* ---- LOGICAL_INPUT: scheduled keyboard and mouse input ----
+ * "F:lmb,F:kXX,..." (frames from the reset, as everywhere): lmb holds the left
+ * mouse button (CIA-A PRA bit 6 low) for 5 frames; kXX presses the raw Amiga
+ * key $XX and releases it 3 frames later. For programs without a console
+ * (Logica 2.0 from the floppy). */
+struct in_event { unsigned frame; int key; };	/* key -1 = left mouse button */
+static std::vector<in_event> in_events;
+bool logical_lmb;
+static unsigned lmb_until;
+
+static void input_load(const char *s)
+{
+	while (*s) {
+		unsigned f;
+		char what[16];
+		int n = 0;
+		if (sscanf(s, "%u:%15[^,]%n", &f, what, &n) < 2)
+			break;
+		if (!strcmp(what, "lmb"))
+			in_events.push_back({ f, -1 });
+		else if (what[0] == 'k')
+			in_events.push_back({ f, (int)strtol(what + 1, NULL, 16) });
+		s += n;
+		if (*s == ',')
+			s++;
+	}
+	fprintf(stderr, "logical_hooks: LOGICAL_INPUT: %zu events\n", in_events.size());
+}
+
+static void input_frame(unsigned f)
+{
+	if (logical_lmb && f >= lmb_until)
+		logical_lmb = false;
+	for (auto &e : in_events) {
+		if (e.key == -1 && e.frame == f) {
+			logical_lmb = true;
+			lmb_until = f + 5;
+		} else if (e.key >= 0 && e.frame == f) {
+			inputdevice_do_keyboard(e.key, 1);
+		} else if (e.key >= 0 && e.frame + 3 == f) {
+			inputdevice_do_keyboard(e.key, 0);
+		}
+	}
+}
+
 void logical_vsync(void)
 {
 	lh_frames++;
+	if (!in_events.empty())
+		input_frame(lh_frame());
 	/* flush a final character whose stop bit has no following edge */
 	if (ttl_decode && ttl_in_frame)
 		ttl_advance(cpu_now());
@@ -865,6 +913,8 @@ static void logical_hooks_init(void)
 		logical_ciaa_ta_dead = true;
 	if ((s = getenv("LOGICAL_FAULT_CIA_DEAD")) && atoi(s))
 		logical_cia_dead = true;
+	if ((s = getenv("LOGICAL_INPUT")) && *s)
+		input_load(s);
 	if ((s = getenv("LOGICAL_PAULA_IN")) && *s)
 		logical_paula_in = load_bursts(s, pin_bursts, false);
 	if ((s = getenv("LOGICAL_PAULA_LOOPBACK")) && atoi(s)) {

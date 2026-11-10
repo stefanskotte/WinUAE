@@ -137,6 +137,7 @@ void logical_ciab_pa_write(uae_u8 pra, uae_u8 dra);	/* after CIA-B PRA/DDRA writ
 void logical_ciaa_pra_out(uae_u8 v);
 void logical_ciaa_prb_write(uae_u8 prb, uae_u8 drb);	/* after CIA-A PRB write */
 void logical_vsync(void);				/* once per frame */
+extern bool logical_lmb;			/* LOGICAL_INPUT: left mouse button held */
 uae_u16 logical_beam_read(int reg, uae_u16 v);		/* reg 0 = VPOSR, 1 = VHPOSR */
 uae_u16 logical_serdatr(uae_u16 v);
 uae_u8 logical_ciab_pa_read(uae_u8 v, uae_u8 dra);	/* CIA-B PRA read value */

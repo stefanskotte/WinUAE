@@ -1923,6 +1923,8 @@ static uae_u8 ReadCIAA(uae_u32 addr, uae_u32 *flags)
 		}
 		uae_u8 v = DISK_status_ciaa() & 0x3c;
 		v |= handle_joystick_buttons(c->pra, c->dra);
+		if (logical_lmb)
+			v &= ~0x40;	/* LOGICAL_INPUT: port 1 fire / left mouse button */
 		v |= (c->pra | (c->dra ^ 3)) & 0x03;
 		v = dongle_cia_read(0, reg, c->dra, v);
 #ifdef ARCADIA
