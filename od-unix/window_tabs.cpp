@@ -27,7 +27,9 @@ struct entry {
 	std::string label;
 };
 
-bool s_option;
+/* logical-hooks: on by default until reinauer/WinUAE#28 is merged;
+ * WINUAE_WINDOW_TABS=0 or window_tabs=false turns it off. */
+bool s_option = true;
 bool s_active;
 int s_sock = -1;
 std::string s_dir;
@@ -214,7 +216,9 @@ bool window_tabs_start(const char *config_path, window_tab_geom *adopt, bool *ha
 {
 	*have_adopt = false;
 	const char *env = getenv("WINUAE_WINDOW_TABS");
-	bool on = s_option || (env && env[0] && strcmp(env, "0") != 0);
+	bool on = s_option;
+	if (env && env[0])
+		on = strcmp(env, "0") != 0;
 	if (!on || s_active)
 		return s_active;
 
