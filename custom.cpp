@@ -54,6 +54,9 @@
 #include "specialmonitors.h"
 #endif
 #include "logical_hooks.h"
+#ifdef ALICE_COSIM
+#include "alice_cosim.h"
+#endif
 
 #define VPOSW_DISABLED 0
 #define VPOSW_DEBUG 0
@@ -6675,6 +6678,276 @@ void custom_cpuchange(void)
 }
 
 
+/* ---- Alice (8374) co-simulation hook and its run-harness hooks ----
+ *
+ * Harness hooks, always compiled, active only when the variable is set:
+ *   ALICE_COSIM_FRAMES=N   quit after N frames (vsyncs since emulator start)
+ *   ALICE_COSIM_SHOT=path  at that last frame save the display as a PNG to path
+ *
+ * Co-simulation, compiled only with -DWINUAE_UNIX_ALICE_COSIM_DIR=<ralice-hdl repo>
+ * (ALICE_COSIM=1, links <repo>/cosim/build/libalice_cosim.a, API in <repo>/cosim/alice_cosim.h):
+ *   ALICE_COSIM=beam:shadow|beam:drive  block modes; unset or every block off = stock behaviour
+ *   ALICE_COSIM_LEDGER=path             divergence ledger (default <repo>/sim/divergences.yaml)
+ *   ALICE_COSIM_REPORT=path             JSON-lines divergence report (default: none)
+ * Every do_cck() entry passes WinUAE's beam state (its result of the previous CCK, taken at the
+ * end of that do_cck()) to the Verilated Alice, which compares it with its own result of that CCK
+ * and steps one CCK. CPU register writes between two do_cck() calls go to the model too
+ * (custom_wput_1) and land in the tail of the CCK just completed, so both sides show their effect
+ * in the next result. In drive mode WinUAE's beam variables are replaced by the HDL's result after
+ * inc_cck(); WinUAE's own result is kept and is what the next call compares. After an unledgered
+ * divergence the model re-syncs from WinUAE's result and, in drive mode, WinUAE continues from it
+ * too. custom_reset() resets the model (a reset from inside do_cck() also steps it for the rest of
+ * that CCK). A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
+ * At exit stderr gets "alice-cosim: divergences=N errors=M".
+ */
+static int alice_harness_frames_limit = -1;
+static const char *alice_harness_shot;
+static unsigned alice_harness_frame;
+static bool alice_harness_done;
+
+#ifdef ALICE_COSIM
+static bool alice_cosim_on;		/* initialised, some block not off */
+static bool alice_cosim_drive;
+static bool alice_cosim_have_saved, alice_cosim_have_result;
+static bool alice_cosim_before_inc;	/* inside do_cck(), before inc_cck() */
+static alice_cck_state alice_cosim_hdl, alice_cosim_saved, alice_cosim_written, alice_cosim_result;
+
+static void alice_cosim_read(alice_beam_state *b)
+{
+	b->hpos = (uae_u8)agnus_hpos;
+	b->vpos = (uae_u16)vpos;
+	b->lof = lof_store ? 1 : 0;
+	b->lol = lol ? 1 : 0;
+	b->hsync = ((beamcon0 & BEAMCON0_VARHSYEN) ? agnus_phsync : agnus_hsync) ? 1 : 0;
+	b->vsync = ((beamcon0 & BEAMCON0_VARVSYEN) ? agnus_pvsync : agnus_vsync) ? 1 : 0;
+	b->csync = ((beamcon0 & BEAMCON0_VARCSYEN) ? agnus_pcsync : agnus_csync) ? 1 : 0;
+	b->hblank = agnus_phblank ? 1 : 0;
+	b->vblank = ((beamcon0 & BEAMCON0_VARVBEN) ? agnus_pvb != 0 : agnus_vb == 1) ? 1 : 0;
+}
+
+/* drive: load the HDL's result into WinUAE's variables (only fields that differ, so a pending
+   agnus_vb == 2 behind an agreeing vblank survives) */
+static void alice_cosim_write(const alice_beam_state *h)
+{
+	alice_beam_state w;
+	alice_cosim_read(&w);
+	if (w.hpos != h->hpos) {
+		agnus_hpos = h->hpos;
+		if (!beamcon0_dual) {
+			hhpos = agnus_hpos;
+		}
+	}
+	if (w.vpos != h->vpos) {
+		vpos = h->vpos;
+	}
+	if (w.lof != h->lof) {
+		lof_store = h->lof != 0;
+	}
+	if (w.lol != h->lol) {
+		lol = h->lol != 0;
+		setmaxhpos();
+	}
+	if (w.hsync != h->hsync) {
+		if (beamcon0 & BEAMCON0_VARHSYEN) {
+			agnus_phsync = h->hsync != 0;
+		} else {
+			agnus_hsync = h->hsync != 0;
+		}
+	}
+	if (w.vsync != h->vsync) {
+		if (beamcon0 & BEAMCON0_VARVSYEN) {
+			agnus_pvsync = h->vsync != 0;
+		} else {
+			agnus_vsync = h->vsync != 0;
+		}
+	}
+	if (w.csync != h->csync) {
+		if (beamcon0 & BEAMCON0_VARCSYEN) {
+			agnus_pcsync = h->csync != 0;
+		} else {
+			agnus_csync = h->csync != 0;
+		}
+	}
+	if (w.hblank != h->hblank) {
+		agnus_phblank = h->hblank != 0;
+	}
+	if (w.vblank != h->vblank) {
+		if (beamcon0 & BEAMCON0_VARVBEN) {
+			agnus_pvb = h->vblank != 0;
+		} else {
+			agnus_vb = h->vblank ? 1 : 0;
+		}
+		update_agnus_vb();
+	}
+}
+
+static void alice_cosim_summary(void)
+{
+	if (!alice_cosim_on) {
+		return;
+	}
+	alice_cosim_on = false;
+	fprintf(stderr, "alice-cosim: divergences=%llu errors=%llu\n",
+		(unsigned long long)alice_cosim_divergences(), (unsigned long long)alice_cosim_errors());
+	alice_cosim_finish();
+}
+
+static bool alice_cosim_ce(void)
+{
+	return currprefs.cpu_cycle_exact && currprefs.cpu_memory_cycle_exact && currprefs.blitter_cycle_exact;
+}
+
+static void alice_cosim_refuse(void)
+{
+	fprintf(stderr, "alice-cosim: config not cycle-exact\n");
+	alice_cosim_summary();
+	fflush(NULL);
+	_exit(3);
+}
+
+static void alice_cosim_init_env(void)
+{
+	const char *modes = getenv("ALICE_COSIM");
+	if (!modes || !*modes) {
+		return;
+	}
+	const char *ledger = getenv("ALICE_COSIM_LEDGER");
+	if (!ledger || !*ledger) {
+		ledger = ALICE_COSIM_DIR "/sim/divergences.yaml";
+	}
+	const char *report = getenv("ALICE_COSIM_REPORT");
+	int rc = alice_cosim_init(modes, ledger, report ? report : "");
+	if (rc < 0) {
+		fprintf(stderr, "alice-cosim: init failed (%d) for ALICE_COSIM=%s\n", rc, modes);
+		fflush(NULL);
+		_exit(2);
+	}
+	if (alice_cosim_mode("beam") == ALICE_OFF) {
+		alice_cosim_finish();
+		return;
+	}
+	alice_cosim_drive = alice_cosim_mode("beam") == ALICE_DRIVE;
+	alice_cosim_on = true;
+	atexit(alice_cosim_summary);
+	fprintf(stderr, "alice-cosim: %s\n", modes);
+	if (!alice_cosim_ce()) {
+		alice_cosim_refuse();
+	}
+}
+
+/* do_cck() entry: compare WinUAE's result of the previous CCK (taken at the end of that
+   do_cck(), see below) with the HDL's, step the HDL. Register writes made since then (CPU,
+   between two do_cck() calls) reach the HDL in the tail of that CCK and both sides show their
+   effect in the next result. After a reset the state is read here. */
+static void alice_cosim_cck_entry(void)
+{
+	if (custom_fastmode > 0 || !alice_cosim_ce()) {
+		alice_cosim_refuse();
+	}
+	alice_cck_state w;
+	if (alice_cosim_have_result) {
+		w = alice_cosim_result;
+	} else {
+		alice_cosim_read(&w.beam);
+	}
+	uint64_t n = alice_cosim_divergences() + alice_cosim_errors();
+	alice_cosim_cck((uint64_t)currcycle_cck, &w, &alice_cosim_hdl);
+	if (alice_cosim_drive && alice_cosim_divergences() + alice_cosim_errors() != n) {
+		/* the HDL was re-synced from WinUAE's own result: WinUAE continues from it too (its
+		   variables still hold the HDL's previous result) */
+		alice_cosim_write(&w.beam);
+	}
+	alice_cosim_before_inc = true;
+}
+
+/* do_cck() end: WinUAE's own result of this CCK. In drive mode a variable that still holds the
+   HDL's value was not changed after inc_cck(): its WinUAE value is the one saved before the
+   HDL's was loaded. */
+static void alice_cosim_cck_end(void)
+{
+	alice_cosim_read(&alice_cosim_result.beam);
+	alice_cosim_have_result = true;
+	if (alice_cosim_drive && alice_cosim_have_saved) {
+		alice_beam_state *w = &alice_cosim_result.beam, *s = &alice_cosim_saved.beam, *d = &alice_cosim_written.beam;
+#define ALICE_COSIM_KEEP(f) if (w->f == d->f) w->f = s->f
+		ALICE_COSIM_KEEP(hpos); ALICE_COSIM_KEEP(vpos); ALICE_COSIM_KEEP(lof); ALICE_COSIM_KEEP(lol);
+		ALICE_COSIM_KEEP(hsync); ALICE_COSIM_KEEP(vsync); ALICE_COSIM_KEEP(csync);
+		ALICE_COSIM_KEEP(hblank); ALICE_COSIM_KEEP(vblank);
+#undef ALICE_COSIM_KEEP
+	}
+}
+
+/* after inc_cck(); drive: load the HDL's result */
+static void alice_cosim_cck_inc(void)
+{
+	alice_cosim_before_inc = false;
+	if (!alice_cosim_drive) {
+		return;
+	}
+	alice_cosim_read(&alice_cosim_saved.beam);
+	alice_cosim_have_saved = true;
+	alice_cosim_write(&alice_cosim_hdl.beam);
+	alice_cosim_read(&alice_cosim_written.beam);
+}
+#endif
+
+static void alice_hook_reset(bool hardreset)
+{
+	static bool initialised;
+	if (!initialised) {
+		initialised = true;
+		const char *s = getenv("ALICE_COSIM_FRAMES");
+		if (s && *s) {
+			alice_harness_frames_limit = atoi(s);
+		}
+		s = getenv("ALICE_COSIM_SHOT");
+		if (s && *s) {
+			alice_harness_shot = s;
+		}
+#ifdef ALICE_COSIM
+		alice_cosim_init_env();
+#endif
+	}
+#ifdef ALICE_COSIM
+	if (alice_cosim_on) {
+		fprintf(stderr, "alice-cosim: %s reset at vpos %d\n", hardreset ? "hard" : "soft", vpos);
+		alice_cosim_reset(currprefs.ntscmode ? 0 : 1);
+		alice_cosim_have_saved = alice_cosim_have_result = false;
+		if (alice_cosim_before_inc) {
+			/* reset from inside do_cck() (e.g. the keyboard reset from the hsync handler): the HDL
+			   has already stepped this CCK, WinUAE still runs its inc_cck() on the reset state, so
+			   step the reset HDL once more for the rest of this CCK (first call after a reset: any
+			   cck index; it compares the reset states) */
+			alice_cck_state w;
+			alice_cosim_read(&w.beam);
+			alice_cosim_cck((uint64_t)currcycle_cck, &w, &alice_cosim_hdl);
+		}
+	}
+#endif
+}
+
+/* once per frame, next to logical_vsync() */
+static void alice_harness_vsync(void)
+{
+	if (alice_harness_frames_limit < 0 || alice_harness_done) {
+		return;
+	}
+	if (++alice_harness_frame < (unsigned)alice_harness_frames_limit) {
+		return;
+	}
+	alice_harness_done = true;
+	if (alice_harness_shot) {
+		bool ok = screenshot_save(0, alice_harness_shot);
+		fprintf(stderr, "alice-harness: frame %u screenshot %s: %s\n", alice_harness_frame,
+			alice_harness_shot, ok ? "ok" : "failed");
+	}
+#ifdef ALICE_COSIM
+	alice_cosim_summary();
+#endif
+	fprintf(stderr, "alice-harness: quit after %u frames\n", alice_harness_frame);
+	uae_quit();
+}
+
 void custom_reset(bool hardreset, bool keyboardreset)
 {
 	custom_end_drawing();
@@ -7049,6 +7322,7 @@ void custom_reset(bool hardreset, bool keyboardreset)
 	resetfulllinestate();
 	updateprghpostable();
 	start_draw_denise();
+	alice_hook_reset(hardreset);
 
 #ifdef ACTION_REPLAY
 	/* Doing this here ensures we can use the 'reset' command from within AR */
@@ -7676,6 +7950,11 @@ static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 	value &= 0xffff;
 	custom_storage[addr >> 1].value = (uae_u16)value;
 	custom_storage[addr >> 1].pc = copper_access ? cop_state.ip | 1 : M68K_GETPC;
+#ifdef ALICE_COSIM
+	if (alice_cosim_on) {
+		alice_cosim_reg_write((uae_u16)addr, (uae_u16)value);
+	}
+#endif
 #ifdef ACTION_REPLAY
 #ifdef ACTION_REPLAY_COMMON
 	ar_custom[addr + 0]=(uae_u8)(value >> 8);
@@ -11238,6 +11517,7 @@ static void custom_trigger_start(void)
 
 		vsync_counter++;
 		logical_vsync();
+		alice_harness_vsync();
 		COPJMP(1, true);
 
 		if (bplcon0 & 4) {
@@ -11264,6 +11544,7 @@ static void custom_trigger_start(void)
 
 			vsync_counter++;
 			logical_vsync();
+			alice_harness_vsync();
 
 		} else {
 
@@ -12369,6 +12650,11 @@ static void generate_dma_requests(void)
 
 static void do_cck(bool docycles)
 {
+#ifdef ALICE_COSIM
+	if (alice_cosim_on) {
+		alice_cosim_cck_entry();
+	}
+#endif
 	get_cck_clock();
 
 	if (!custom_disabled) {
@@ -12408,6 +12694,11 @@ static void do_cck(bool docycles)
 	decide_hsync();
 
 	inc_cck();
+#ifdef ALICE_COSIM
+	if (alice_cosim_on) {
+		alice_cosim_cck_inc();
+	}
+#endif
 	if (docycles) {
 		do_cycles_normal(1 * CYCLE_UNIT);
 	}
@@ -12421,6 +12712,11 @@ static void do_cck(bool docycles)
 	if (custom_fastmode <= 0) {
 		generate_dmal();
 	}
+#ifdef ALICE_COSIM
+	if (alice_cosim_on) {
+		alice_cosim_cck_end();
+	}
+#endif
 }
 
 static uae_u16 quick_strobe(void)
