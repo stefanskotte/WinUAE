@@ -6693,11 +6693,17 @@ void custom_cpuchange(void)
  * end of that do_cck()) to the Verilated Alice, which compares it with its own result of that CCK
  * and steps one CCK. CPU register writes between two do_cck() calls go to the model too
  * (custom_wput_1) and land in the tail of the CCK just completed, so both sides show their effect
- * in the next result. In drive mode WinUAE's beam variables are replaced by the HDL's result after
- * inc_cck(); WinUAE's own result is kept and is what the next call compares. After an unledgered
- * divergence the model re-syncs from WinUAE's result and, in drive mode, WinUAE continues from it
- * too. custom_reset() resets the model (a reset from inside do_cck() also steps it for the rest of
- * that CCK). A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
+ * in the next result (compare point accepted as controller Ruling 6). Copper writes happen inside
+ * do_cck() before inc_cck(): a copper write with an immediate effect on a compared signal reaches
+ * the model one CCK after WinUAE (not seen with Kickstart; see sim/divergences.yaml header).
+ * Drive is "drive with fallback" (Ruling 7): while both agree, WinUAE's beam variables are replaced
+ * by the HDL's result after inc_cck() and WinUAE's own result is kept as the next compare value;
+ * after an unledgered divergence the model re-syncs from WinUAE's result and WinUAE continues from
+ * its own result for the fields that diverged. custom_reset() resets the model (hard reset: LOF
+ * cleared too, as lof_store; a reset from inside do_cck() also steps it for the rest of that CCK).
+ * A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
+ * ALICE_COSIM_FAULT=<field>@<cck> (test hook): flip that field of the HDL result of CCK <cck> once
+ * (hpos, vpos, lof, lol, hsync, vsync, csync, hblank, vblank); only drive passes it to WinUAE.
  * At exit stderr gets "alice-cosim: divergences=N errors=M".
  */
 static int alice_harness_frames_limit = -1;
@@ -6711,6 +6717,10 @@ static bool alice_cosim_drive;
 static bool alice_cosim_have_saved, alice_cosim_have_result;
 static bool alice_cosim_before_inc;	/* inside do_cck(), before inc_cck() */
 static alice_cck_state alice_cosim_hdl, alice_cosim_saved, alice_cosim_written, alice_cosim_result;
+static char alice_cosim_fault_field[16];
+static long long alice_cosim_fault_cck = -1;
+
+#define ALICE_COSIM_FIELDS(X) X(hpos) X(vpos) X(lof) X(lol) X(hsync) X(vsync) X(csync) X(hblank) X(vblank)
 
 static void alice_cosim_read(alice_beam_state *b)
 {
@@ -6827,6 +6837,12 @@ static void alice_cosim_init_env(void)
 		return;
 	}
 	alice_cosim_drive = alice_cosim_mode("beam") == ALICE_DRIVE;
+	const char *f = getenv("ALICE_COSIM_FAULT");
+	if (f && *f && sscanf(f, "%15[a-z]@%lld", alice_cosim_fault_field, &alice_cosim_fault_cck) != 2) {
+		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want field@cck)\n", f);
+		fflush(NULL);
+		_exit(2);
+	}
 	alice_cosim_on = true;
 	atexit(alice_cosim_summary);
 	fprintf(stderr, "alice-cosim: %s\n", modes);
@@ -6851,11 +6867,27 @@ static void alice_cosim_cck_entry(void)
 		alice_cosim_read(&w.beam);
 	}
 	uint64_t n = alice_cosim_divergences() + alice_cosim_errors();
+	alice_beam_state compared = alice_cosim_hdl.beam;	/* the HDL state this call compares */
 	alice_cosim_cck((uint64_t)currcycle_cck, &w, &alice_cosim_hdl);
 	if (alice_cosim_drive && alice_cosim_divergences() + alice_cosim_errors() != n) {
-		/* the HDL was re-synced from WinUAE's own result: WinUAE continues from it too (its
-		   variables still hold the HDL's previous result) */
-		alice_cosim_write(&w.beam);
+		/* the HDL was re-synced from WinUAE's own result: WinUAE continues from it too for the
+		   fields that diverged (its variables still hold the HDL's previous result); other fields,
+		   e.g. one a CPU write changed since, stay as they are */
+		alice_beam_state t;
+		alice_cosim_read(&t);
+#define ALICE_COSIM_FALLBACK(f) if (w.beam.f != compared.f) t.f = w.beam.f;
+		ALICE_COSIM_FIELDS(ALICE_COSIM_FALLBACK)
+#undef ALICE_COSIM_FALLBACK
+		alice_cosim_write(&t);
+	}
+	if ((long long)currcycle_cck == alice_cosim_fault_cck) {
+		alice_cosim_fault_cck = -1;
+		bool hit = false;
+#define ALICE_COSIM_FAULT(f) if (!strcmp(alice_cosim_fault_field, #f)) { alice_cosim_hdl.beam.f ^= 1; hit = true; }
+		ALICE_COSIM_FIELDS(ALICE_COSIM_FAULT)
+#undef ALICE_COSIM_FAULT
+		fprintf(stderr, "alice-cosim: fault %s %s at cck %lld\n", alice_cosim_fault_field,
+			hit ? "injected" : "unknown", (long long)currcycle_cck);
 	}
 	alice_cosim_before_inc = true;
 }
@@ -6869,10 +6901,8 @@ static void alice_cosim_cck_end(void)
 	alice_cosim_have_result = true;
 	if (alice_cosim_drive && alice_cosim_have_saved) {
 		alice_beam_state *w = &alice_cosim_result.beam, *s = &alice_cosim_saved.beam, *d = &alice_cosim_written.beam;
-#define ALICE_COSIM_KEEP(f) if (w->f == d->f) w->f = s->f
-		ALICE_COSIM_KEEP(hpos); ALICE_COSIM_KEEP(vpos); ALICE_COSIM_KEEP(lof); ALICE_COSIM_KEEP(lol);
-		ALICE_COSIM_KEEP(hsync); ALICE_COSIM_KEEP(vsync); ALICE_COSIM_KEEP(csync);
-		ALICE_COSIM_KEEP(hblank); ALICE_COSIM_KEEP(vblank);
+#define ALICE_COSIM_KEEP(f) if (w->f == d->f) w->f = s->f;
+		ALICE_COSIM_FIELDS(ALICE_COSIM_KEEP)
 #undef ALICE_COSIM_KEEP
 	}
 }
@@ -6911,7 +6941,11 @@ static void alice_hook_reset(bool hardreset)
 #ifdef ALICE_COSIM
 	if (alice_cosim_on) {
 		fprintf(stderr, "alice-cosim: %s reset at vpos %d\n", hardreset ? "hard" : "soft", vpos);
-		alice_cosim_reset(currprefs.ntscmode ? 0 : 1);
+		if (hardreset) {
+			alice_cosim_reset_hard(currprefs.ntscmode ? 0 : 1);
+		} else {
+			alice_cosim_reset(currprefs.ntscmode ? 0 : 1);
+		}
 		alice_cosim_have_saved = alice_cosim_have_result = false;
 		if (alice_cosim_before_inc) {
 			/* reset from inside do_cck() (e.g. the keyboard reset from the hsync handler): the HDL
@@ -6944,7 +6978,8 @@ static void alice_harness_vsync(void)
 #ifdef ALICE_COSIM
 	alice_cosim_summary();
 #endif
-	fprintf(stderr, "alice-harness: quit after %u frames\n", alice_harness_frame);
+	fprintf(stderr, "alice-harness: quit after %u frames at cck %lld\n", alice_harness_frame,
+		(long long)currcycle_cck);
 	uae_quit();
 }
 
