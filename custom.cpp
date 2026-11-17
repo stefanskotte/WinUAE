@@ -6806,6 +6806,7 @@ static void alice_load_beam(const alice_beam_state *h, uint32_t fields)
 	}
 	if (fields & ALICE_COSIM_BIT(beam, equ)) {
 		agnus_p_ve = h->equ != 0;
+		update_fast_vb();	/* vb_fast = equ || vb, as the other P_VE writers keep it */
 	}
 	/* vb_strobe is compare-only: nothing to load (the registers that drive it are the vblank ones) */
 }
