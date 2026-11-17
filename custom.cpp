@@ -6689,21 +6689,27 @@ void custom_cpuchange(void)
  *   ALICE_COSIM=beam:shadow|beam:drive  block modes; unset or every block off = stock behaviour
  *   ALICE_COSIM_LEDGER=path             divergence ledger (default <repo>/sim/divergences.yaml)
  *   ALICE_COSIM_REPORT=path             JSON-lines divergence report (default: none)
- * Every do_cck() entry passes WinUAE's beam state (its result of the previous CCK, taken at the
- * end of that do_cck()) to the Verilated Alice, which compares it with its own result of that CCK
- * and steps one CCK. CPU register writes between two do_cck() calls go to the model too
- * (custom_wput_1) and land in the tail of the CCK just completed, so both sides show their effect
- * in the next result (compare point accepted as controller Ruling 6). Copper writes happen inside
- * do_cck() before inc_cck(): a copper write with an immediate effect on a compared signal reaches
- * the model one CCK after WinUAE (not seen with Kickstart; see sim/divergences.yaml header).
- * Drive is "drive with fallback" (Ruling 7): while both agree, WinUAE's beam variables are replaced
- * by the HDL's result after inc_cck() and WinUAE's own result is kept as the next compare value;
- * after an unledgered divergence the model re-syncs from WinUAE's result and WinUAE continues from
- * its own result for the fields that diverged. custom_reset() resets the model (hard reset: LOF
- * cleared too, as lof_store; a reset from inside do_cck() also steps it for the rest of that CCK).
+ * The blocks are those of the registry in alice_cosim.h (ALICE_COSIM_BLOCKS); each has a
+ * hand-written alice_read_<block>() and alice_load_<block>() below, and the hook's block table
+ * is generated from the registry.
+ * Seam (ralice-hdl spec §6, Ruling 2b-3): at the end of do_cck() for CCK n (after generate_dmal())
+ * the model steps CCK n (alice_cosim_step; register writes since its previous step, CPU writes
+ * between two do_cck() calls and copper writes inside do_cck(), land in that step), WinUAE's state
+ * of every block is read, and alice_cosim_compare() compares WinUAE's result of CCK n with the
+ * HDL's (compare point: Ruling 6). Drive is "drive with fallback" (Ruling 7): for each block in
+ * drive, the HDL's value of every field that differs from WinUAE's and is not in the re-sync mask
+ * the compare returns (the unledgered divergences, re-synced in the model from WinUAE) is loaded
+ * into WinUAE; WinUAE keeps its own value for the masked fields. custom_reset() resets the model
+ * (hard reset: LOF cleared too, as lof_store); the next end-of-do_cck() step starts from it. A
+ * reset from inside do_cck() (keyboard reset in hsync_handler(), after custom_trigger_start()'s
+ * vpos++; CPU RESET in do_cycles_normal()) lands part-way through that CCK: the model first steps
+ * that CCK (its result is not compared), so the counters the reset keeps carry this CCK's
+ * increment as WinUAE's do, then resets. If the reset came after inc_cck(), WinUAE's result of
+ * the CCK is the reset state itself: the end-of-do_cck() step and compare are skipped.
  * A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
- * ALICE_COSIM_FAULT=<field>@<cck> (test hook): flip that field of the HDL result of CCK <cck> once
- * (hpos, vpos, lof, lol, hsync, vsync, csync, hblank, vblank); only drive passes it to WinUAE.
+ * ALICE_COSIM_FAULT=<block>.<field>@<cck>[+<count>] (test hook): flip bit 0 of that field in the
+ * value drive loads into WinUAE at the end of CCK <cck>, for <count> CCKs (default 1); shadow
+ * loads nothing. An unknown block or field, or a malformed value, exits 2.
  * At exit stderr gets "alice-cosim: divergences=N errors=M".
  */
 static int alice_harness_frames_limit = -1;
@@ -6713,16 +6719,16 @@ static bool alice_harness_done;
 
 #ifdef ALICE_COSIM
 static bool alice_cosim_on;		/* initialised, some block not off */
-static bool alice_cosim_drive;
-static bool alice_cosim_have_saved, alice_cosim_have_result;
-static bool alice_cosim_before_inc;	/* inside do_cck(), before inc_cck() */
-static alice_cck_state alice_cosim_hdl, alice_cosim_saved, alice_cosim_written, alice_cosim_result;
-static char alice_cosim_fault_field[16];
-static long long alice_cosim_fault_cck = -1;
+static alice_mode alice_cosim_modes[ALICE_BLOCK_COUNT];
+static uint64_t alice_cosim_cck_index;	/* CCK of the running do_cck() */
+static bool alice_cosim_in_cck;		/* between do_cck() entry and end */
+static bool alice_cosim_skip_step;	/* reset after inc_cck() in this do_cck() */
+static int alice_cosim_fault_block = -1;
+static uint32_t alice_cosim_fault_fields;
+static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
 
-#define ALICE_COSIM_FIELDS(X) X(hpos) X(vpos) X(lof) X(lol) X(hsync) X(vsync) X(csync) X(hblank) X(vblank)
-
-static void alice_cosim_read(alice_beam_state *b)
+/* beam: WinUAE's beam state, the fields of ALICE_BEAM_FIELDS */
+static void alice_read_beam(alice_beam_state *b)
 {
 	b->hpos = (uae_u8)agnus_hpos;
 	b->vpos = (uae_u16)vpos;
@@ -6735,53 +6741,51 @@ static void alice_cosim_read(alice_beam_state *b)
 	b->vblank = ((beamcon0 & BEAMCON0_VARVBEN) ? agnus_pvb != 0 : agnus_vb == 1) ? 1 : 0;
 }
 
-/* drive: load the HDL's result into WinUAE's variables (only fields that differ, so a pending
-   agnus_vb == 2 behind an agreeing vblank survives) */
-static void alice_cosim_write(const alice_beam_state *h)
+/* drive: load the fields in `fields` (bit i = field i of ALICE_BEAM_FIELDS) from *h. The caller
+   passes only fields that differ, so a pending agnus_vb == 2 behind an agreeing vblank survives. */
+static void alice_load_beam(const alice_beam_state *h, uint32_t fields)
 {
-	alice_beam_state w;
-	alice_cosim_read(&w);
-	if (w.hpos != h->hpos) {
+	if (fields & (1u << 0)) {
 		agnus_hpos = h->hpos;
 		if (!beamcon0_dual) {
 			hhpos = agnus_hpos;
 		}
 	}
-	if (w.vpos != h->vpos) {
+	if (fields & (1u << 1)) {
 		vpos = h->vpos;
 	}
-	if (w.lof != h->lof) {
+	if (fields & (1u << 2)) {
 		lof_store = h->lof != 0;
 	}
-	if (w.lol != h->lol) {
+	if (fields & (1u << 3)) {
 		lol = h->lol != 0;
 		setmaxhpos();
 	}
-	if (w.hsync != h->hsync) {
+	if (fields & (1u << 4)) {
 		if (beamcon0 & BEAMCON0_VARHSYEN) {
 			agnus_phsync = h->hsync != 0;
 		} else {
 			agnus_hsync = h->hsync != 0;
 		}
 	}
-	if (w.vsync != h->vsync) {
+	if (fields & (1u << 5)) {
 		if (beamcon0 & BEAMCON0_VARVSYEN) {
 			agnus_pvsync = h->vsync != 0;
 		} else {
 			agnus_vsync = h->vsync != 0;
 		}
 	}
-	if (w.csync != h->csync) {
+	if (fields & (1u << 6)) {
 		if (beamcon0 & BEAMCON0_VARCSYEN) {
 			agnus_pcsync = h->csync != 0;
 		} else {
 			agnus_csync = h->csync != 0;
 		}
 	}
-	if (w.hblank != h->hblank) {
+	if (fields & (1u << 7)) {
 		agnus_phblank = h->hblank != 0;
 	}
-	if (w.vblank != h->vblank) {
+	if (fields & (1u << 8)) {
 		if (beamcon0 & BEAMCON0_VARVBEN) {
 			agnus_pvb = h->vblank != 0;
 		} else {
@@ -6790,6 +6794,40 @@ static void alice_cosim_write(const alice_beam_state *h)
 		update_agnus_vb();
 	}
 }
+
+/* block table, generated from the registry */
+struct alice_cosim_block {
+	const char *name;
+	const char *const *fields;
+	int nfields;
+	void (*read)(alice_cck_state *s);
+	uint32_t (*diff)(const alice_cck_state *a, const alice_cck_state *b);	/* fields that differ */
+	void (*flip)(alice_cck_state *s, uint32_t fields);			/* bit 0 of these fields */
+	void (*load)(const alice_cck_state *s, uint32_t fields);
+	uint32_t (*resync)(const alice_resync *r);
+};
+#define ALICE_HOOK_NAME_(t, f) #f,
+#define ALICE_HOOK_DIFF_(t, f) if (x->f != y->f) { m |= bit; } bit <<= 1;
+#define ALICE_HOOK_FLIP_(t, f) if (fields & bit) { s->f ^= 1; } bit <<= 1;
+#define ALICE_HOOK_BLOCK_(b, FIELDS) \
+	static const char *const alice_hook_fields_##b[] = { FIELDS(ALICE_HOOK_NAME_) }; \
+	static void alice_hook_read_##b(alice_cck_state *s) { alice_read_##b(&s->b); } \
+	static uint32_t alice_hook_diff_##b(const alice_cck_state *a, const alice_cck_state *c) \
+	{ const alice_##b##_state *x = &a->b, *y = &c->b; uint32_t m = 0, bit = 1; FIELDS(ALICE_HOOK_DIFF_) (void)bit; return m; } \
+	static void alice_hook_flip_##b(alice_cck_state *a, uint32_t fields) \
+	{ alice_##b##_state *s = &a->b; uint32_t bit = 1; FIELDS(ALICE_HOOK_FLIP_) (void)bit; } \
+	static void alice_hook_load_##b(const alice_cck_state *s, uint32_t fields) { alice_load_##b(&s->b, fields); } \
+	static uint32_t alice_hook_resync_##b(const alice_resync *r) { return r->b; }
+ALICE_COSIM_BLOCKS(ALICE_HOOK_BLOCK_)
+#define ALICE_HOOK_ENTRY_(b, FIELDS) { #b, alice_hook_fields_##b, \
+	(int)(sizeof(alice_hook_fields_##b) / sizeof(alice_hook_fields_##b[0])), alice_hook_read_##b, \
+	alice_hook_diff_##b, alice_hook_flip_##b, alice_hook_load_##b, alice_hook_resync_##b },
+static const struct alice_cosim_block alice_cosim_blocks[ALICE_BLOCK_COUNT] = { ALICE_COSIM_BLOCKS(ALICE_HOOK_ENTRY_) };
+#undef ALICE_HOOK_ENTRY_
+#undef ALICE_HOOK_BLOCK_
+#undef ALICE_HOOK_FLIP_
+#undef ALICE_HOOK_DIFF_
+#undef ALICE_HOOK_NAME_
 
 static void alice_cosim_summary(void)
 {
@@ -6815,6 +6853,40 @@ static void alice_cosim_refuse(void)
 	_exit(3);
 }
 
+/* ALICE_COSIM_FAULT=<block>.<field>@<cck>[+<count>]; false on any error */
+static bool alice_cosim_parse_fault(const char *f)
+{
+	char blk[32], fld[32];
+	int n = 0;
+	if (sscanf(f, "%31[a-z0-9_].%31[a-z0-9_]@%lld%n", blk, fld, &alice_cosim_fault_cck, &n) != 3) {
+		return false;
+	}
+	alice_cosim_fault_count = 1;
+	if (f[n] == '+') {
+		int m = 0;
+		if (sscanf(f + n + 1, "%lld%n", &alice_cosim_fault_count, &m) != 1 || alice_cosim_fault_count < 1) {
+			return false;
+		}
+		n += 1 + m;
+	}
+	if (f[n] != 0 || alice_cosim_fault_cck < 0) {
+		return false;
+	}
+	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
+		if (strcmp(blk, alice_cosim_blocks[b].name)) {
+			continue;
+		}
+		for (int i = 0; i < alice_cosim_blocks[b].nfields; i++) {
+			if (!strcmp(fld, alice_cosim_blocks[b].fields[i])) {
+				alice_cosim_fault_block = b;
+				alice_cosim_fault_fields = 1u << i;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void alice_cosim_init_env(void)
 {
 	const char *modes = getenv("ALICE_COSIM");
@@ -6826,20 +6898,26 @@ static void alice_cosim_init_env(void)
 		ledger = ALICE_COSIM_DIR "/sim/divergences.yaml";
 	}
 	const char *report = getenv("ALICE_COSIM_REPORT");
-	int rc = alice_cosim_init(modes, ledger, report ? report : "");
+	const alice_abi abi = ALICE_COSIM_ABI_CURRENT;
+	int rc = alice_cosim_init(modes, ledger, report ? report : "", &abi);
 	if (rc < 0) {
 		fprintf(stderr, "alice-cosim: init failed (%d) for ALICE_COSIM=%s\n", rc, modes);
 		fflush(NULL);
 		_exit(2);
 	}
-	if (alice_cosim_mode("beam") == ALICE_OFF) {
+	bool any = false;
+	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
+		alice_cosim_modes[b] = alice_cosim_mode(alice_cosim_blocks[b].name);
+		any = any || alice_cosim_modes[b] != ALICE_OFF;
+	}
+	if (!any) {
 		alice_cosim_finish();
 		return;
 	}
-	alice_cosim_drive = alice_cosim_mode("beam") == ALICE_DRIVE;
 	const char *f = getenv("ALICE_COSIM_FAULT");
-	if (f && *f && sscanf(f, "%15[a-z]@%lld", alice_cosim_fault_field, &alice_cosim_fault_cck) != 2) {
-		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want field@cck)\n", f);
+	if (f && *f && !alice_cosim_parse_fault(f)) {
+		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>@<cck>[+<count>], "
+			"a block and field of the registry)\n", f);
 		fflush(NULL);
 		_exit(2);
 	}
@@ -6851,73 +6929,52 @@ static void alice_cosim_init_env(void)
 	}
 }
 
-/* do_cck() entry: compare WinUAE's result of the previous CCK (taken at the end of that
-   do_cck(), see below) with the HDL's, step the HDL. Register writes made since then (CPU,
-   between two do_cck() calls) reach the HDL in the tail of that CCK and both sides show their
-   effect in the next result. After a reset the state is read here. */
+/* do_cck() entry: refuse the fast mode, remember this CCK's index */
 static void alice_cosim_cck_entry(void)
 {
 	if (custom_fastmode > 0 || !alice_cosim_ce()) {
 		alice_cosim_refuse();
 	}
-	alice_cck_state w;
-	if (alice_cosim_have_result) {
-		w = alice_cosim_result;
-	} else {
-		alice_cosim_read(&w.beam);
-	}
-	uint64_t n = alice_cosim_divergences() + alice_cosim_errors();
-	alice_beam_state compared = alice_cosim_hdl.beam;	/* the HDL state this call compares */
-	alice_cosim_cck((uint64_t)currcycle_cck, &w, &alice_cosim_hdl);
-	if (alice_cosim_drive && alice_cosim_divergences() + alice_cosim_errors() != n) {
-		/* the HDL was re-synced from WinUAE's own result: WinUAE continues from it too for the
-		   fields that diverged (its variables still hold the HDL's previous result); other fields,
-		   e.g. one a CPU write changed since, stay as they are */
-		alice_beam_state t;
-		alice_cosim_read(&t);
-#define ALICE_COSIM_FALLBACK(f) if (w.beam.f != compared.f) t.f = w.beam.f;
-		ALICE_COSIM_FIELDS(ALICE_COSIM_FALLBACK)
-#undef ALICE_COSIM_FALLBACK
-		alice_cosim_write(&t);
-	}
-	if ((long long)currcycle_cck == alice_cosim_fault_cck) {
-		alice_cosim_fault_cck = -1;
-		bool hit = false;
-#define ALICE_COSIM_FAULT(f) if (!strcmp(alice_cosim_fault_field, #f)) { alice_cosim_hdl.beam.f ^= 1; hit = true; }
-		ALICE_COSIM_FIELDS(ALICE_COSIM_FAULT)
-#undef ALICE_COSIM_FAULT
-		fprintf(stderr, "alice-cosim: fault %s %s at cck %lld\n", alice_cosim_fault_field,
-			hit ? "injected" : "unknown", (long long)currcycle_cck);
-	}
-	alice_cosim_before_inc = true;
+	alice_cosim_cck_index = (uint64_t)currcycle_cck;
+	alice_cosim_in_cck = true;
 }
 
-/* do_cck() end: WinUAE's own result of this CCK. In drive mode a variable that still holds the
-   HDL's value was not changed after inc_cck(): its WinUAE value is the one saved before the
-   HDL's was loaded. */
+/* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
+   of it, and in drive load the HDL's value of every differing field the compare did not re-sync */
 static void alice_cosim_cck_end(void)
 {
-	alice_cosim_read(&alice_cosim_result.beam);
-	alice_cosim_have_result = true;
-	if (alice_cosim_drive && alice_cosim_have_saved) {
-		alice_beam_state *w = &alice_cosim_result.beam, *s = &alice_cosim_saved.beam, *d = &alice_cosim_written.beam;
-#define ALICE_COSIM_KEEP(f) if (w->f == d->f) w->f = s->f;
-		ALICE_COSIM_FIELDS(ALICE_COSIM_KEEP)
-#undef ALICE_COSIM_KEEP
-	}
-}
-
-/* after inc_cck(); drive: load the HDL's result */
-static void alice_cosim_cck_inc(void)
-{
-	alice_cosim_before_inc = false;
-	if (!alice_cosim_drive) {
+	alice_cosim_in_cck = false;
+	if (alice_cosim_skip_step) {
+		alice_cosim_skip_step = false;
 		return;
 	}
-	alice_cosim_read(&alice_cosim_saved.beam);
-	alice_cosim_have_saved = true;
-	alice_cosim_write(&alice_cosim_hdl.beam);
-	alice_cosim_read(&alice_cosim_written.beam);
+	alice_cck_state hdl, w;
+	alice_resync resync;
+	alice_cosim_step(alice_cosim_cck_index, &hdl);
+	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
+		alice_cosim_blocks[b].read(&w);
+	}
+	alice_cosim_compare(&w, &resync);
+	const long long n = (long long)alice_cosim_cck_index;
+	const bool fault = alice_cosim_fault_block >= 0 && n >= alice_cosim_fault_cck &&
+		n - alice_cosim_fault_cck < alice_cosim_fault_count;
+	if (fault && n == alice_cosim_fault_cck) {
+		fprintf(stderr, "alice-cosim: fault %s.%s at cck %lld\n", alice_cosim_blocks[alice_cosim_fault_block].name,
+			alice_cosim_blocks[alice_cosim_fault_block].fields[__builtin_ctz(alice_cosim_fault_fields)], n);
+	}
+	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
+		if (alice_cosim_modes[b] != ALICE_DRIVE) {
+			continue;
+		}
+		const struct alice_cosim_block *blk = &alice_cosim_blocks[b];
+		if (fault && b == alice_cosim_fault_block) {
+			blk->flip(&hdl, alice_cosim_fault_fields);
+		}
+		uint32_t load = blk->diff(&hdl, &w) & ~blk->resync(&resync);
+		if (load) {
+			blk->load(&hdl, load);
+		}
+	}
 }
 #endif
 
@@ -6940,21 +6997,19 @@ static void alice_hook_reset(bool hardreset)
 	}
 #ifdef ALICE_COSIM
 	if (alice_cosim_on) {
-		fprintf(stderr, "alice-cosim: %s reset at vpos %d\n", hardreset ? "hard" : "soft", vpos);
+		const char *where = "between CCKs";
+		if (alice_cosim_in_cck) {
+			/* part-way through do_cck(): step the model through this CCK first (not compared) */
+			alice_cck_state discard;
+			alice_cosim_step(alice_cosim_cck_index, &discard);
+			alice_cosim_skip_step = (uint64_t)currcycle_cck != alice_cosim_cck_index;	/* after inc_cck() */
+			where = alice_cosim_skip_step ? "in do_cck after inc_cck" : "in do_cck before inc_cck";
+		}
+		fprintf(stderr, "alice-cosim: %s reset at vpos %d (%s)\n", hardreset ? "hard" : "soft", vpos, where);
 		if (hardreset) {
 			alice_cosim_reset_hard(currprefs.ntscmode ? 0 : 1);
 		} else {
 			alice_cosim_reset(currprefs.ntscmode ? 0 : 1);
-		}
-		alice_cosim_have_saved = alice_cosim_have_result = false;
-		if (alice_cosim_before_inc) {
-			/* reset from inside do_cck() (e.g. the keyboard reset from the hsync handler): the HDL
-			   has already stepped this CCK, WinUAE still runs its inc_cck() on the reset state, so
-			   step the reset HDL once more for the rest of this CCK (first call after a reset: any
-			   cck index; it compares the reset states) */
-			alice_cck_state w;
-			alice_cosim_read(&w.beam);
-			alice_cosim_cck((uint64_t)currcycle_cck, &w, &alice_cosim_hdl);
 		}
 	}
 #endif
@@ -12729,11 +12784,6 @@ static void do_cck(bool docycles)
 	decide_hsync();
 
 	inc_cck();
-#ifdef ALICE_COSIM
-	if (alice_cosim_on) {
-		alice_cosim_cck_inc();
-	}
-#endif
 	if (docycles) {
 		do_cycles_normal(1 * CYCLE_UNIT);
 	}
