@@ -728,6 +728,7 @@ static void alice_cosim_rga_write(int slot, int type, uae_u16 v);
 static void alice_cosim_alloc_without_request(void);
 static bool alice_cosim_on;		/* initialised, some block not off */
 static bool alice_cosim_copper_hdl;	/* copper block not off: its requests and MOVEs come from the HDL */
+static bool alice_cosim_reset_in_cck;	/* the model was reset part-way through the running do_cck() */
 static uae_u8 alice_cosim_cop_req;	/* copper block req of this CCK (alloc_copper_cycle/_dummy) */
 static uae_u32 alice_cosim_cop_mv;	/* copper block mv of this CCK (custom_wput_copper) */
 #endif
@@ -3066,6 +3067,14 @@ static void COPJMP(int num, bool bsce)
 		cop_state.startstrobe |= st << 0;
 		cop_state.startstrobe |= 4 << 8;
 		cop_state.vblankip = cop1lc;
+#ifdef ALICE_COSIM
+		/* frame-start strobe after a keyboard reset earlier in this do_cck(): the model was reset after
+		   stepping, so it gets this strobe at the end of its step of this CCK, as WinUAE ORs it after
+		   its reset */
+		if (alice_cosim_on && alice_cosim_reset_in_cck) {
+			alice_cosim_frame_start_after_reset();
+		}
+#endif
 	}
 
 	if (custom_disabled) {
@@ -6759,7 +6768,9 @@ void custom_cpuchange(void)
  * copper call whether or not copper_enabled_thisline is set. While the copper block is not off, the HDL
  * copper makes its own requests and MOVEs: write_rga() requests typed CYCLE_COPPER are not passed to
  * ext_*, and custom_wput_1() does not queue a write made with copper_access. A CPU read of COPJMP1/2 is
- * a strobe (custom_wget_1()): it is queued as a write of 0. Drive loads every copper field but req and mv
+ * a strobe (custom_wget_1()): it is queued as a write of 0. A keyboard reset inside do_cck() runs from
+ * custom_trigger_start() before its COPJMP(1, true): that frame-start strobe is passed to the model with
+ * alice_cosim_frame_start_after_reset(), so the reset precedes it in the model as in WinUAE. Drive loads every copper field but req and mv
  * into cop_state, cop1lc/cop2lc and copcon bit 1, then sets copper_enabled_thisline; WinUAE's copper runs
  * its next slot from the loaded state and custom_wput_copper() performs the HDL's MOVEs.
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store); the next
@@ -7257,6 +7268,7 @@ static void alice_cosim_cck_entry(void)
 	alice_cosim_cck_index = (uint64_t)currcycle_cck;
 	alice_cosim_in_cck = true;
 	alice_cosim_shifted = false;
+	alice_cosim_reset_in_cck = false;
 	memset(&alice_cosim_in, 0, sizeof alice_cosim_in);
 	alice_cosim_cop_req = 0;
 	alice_cosim_cop_mv = 0;
@@ -7344,6 +7356,7 @@ static void alice_hook_reset(bool hardreset)
 				/* no known trigger: the comparison of this CCK is lost, make the run fail */
 				alice_cosim_error("reset_after_inc_cck", alice_cosim_cck_index);
 			}
+			alice_cosim_reset_in_cck = true;
 		}
 		fprintf(stderr, "alice-cosim: %s reset at vpos %d (%s)\n", hardreset ? "hard" : "soft", vpos, where);
 		if (hardreset) {
