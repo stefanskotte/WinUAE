@@ -6732,7 +6732,14 @@ void custom_cpuchange(void)
  * CPU reads (alice_cosim_read()): every custom_wget_1() read of an address in ALICE_COSIM_READS
  * (DMACONR, VPOSR, VHPOSR, HHPOSR) passes its final value (after logical_beam_read()) and WinUAE's position
  * to alice_cosim_read_check(); the shim compares it with the HDL's register `latency` CCKs later.
- * drive substitutes no read values (WinUAE's beam state is already the HDL's).
+ * drive substitutes one read value: with rga in drive, the chip ID bits 14:8 of every VPOSR read are
+ * the HDL's (alice_cosim_reg_read(), static bits). The read compare above sees WinUAE's own value, as
+ * a state compare sees WinUAE's state before the drive load. The other reads come from WinUAE's beam
+ * and DMA state, which drive already loads from the HDL.
+ * Block state rga = fmode & 0xC00F (WinUAE keeps the write unmasked in fmode, set_chipset_mode()),
+ * fetchmode_fmode_bpl, fetchmode_fmode_spr (setup_fmodes()' event 2 * CYCLE_UNIT after the write). Drive loads:
+ * fmode through FMODE() (its chipset-mode side effects and the delayed fetch-width event run), the
+ * fetch width through setup_fmodes_delayed() with the other half kept.
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store); the next
  * end-of-do_cck() step starts from it. Between CCKs (power-up, the 68k RESET instruction:
  * cpureset() runs from the CPU, never inside do_cck() in cycle-exact mode) the model only resets.
@@ -6745,7 +6752,8 @@ void custom_cpuchange(void)
  * A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
  * ALICE_COSIM_FAULT=<block>.<field>@<cck>[+<count>] (test hook): flip bit 0 of that field in the
  * value drive loads into WinUAE at the end of CCK <cck>, for <count> CCKs (default 1); shadow
- * loads nothing. An unknown block or field, or a malformed value, exits 2.
+ * loads nothing. rga.vposr_read: flip bit 8 of the ID bits drive substitutes into VPOSR reads during
+ * those CCKs. An unknown block or field, or a malformed value, exits 2.
  * At exit stderr gets "alice-cosim: divergences=N errors=M reads=K" (K = CPU reads compared).
  */
 static int alice_harness_frames_limit = -1;
@@ -6764,6 +6772,7 @@ static bool alice_cosim_shifted;	/* shift_rga() of the running do_cck() done */
 static int alice_cosim_fault_block = -1;
 static uint32_t alice_cosim_fault_fields;
 static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
+static bool alice_cosim_fault_vposr;	/* ALICE_COSIM_FAULT=rga.vposr_read */
 
 static void update_fast_vb(void);
 /* beam: WinUAE's beam state, the fields of ALICE_BEAM_FIELDS */
@@ -6884,6 +6893,26 @@ static void alice_load_dmaslot(const alice_dmaslot_state *h, uint32_t fields)
 	}
 }
 
+/* rga: the fields of ALICE_RGA_FIELDS (the chip ID is compared through VPOSR reads) */
+static void alice_read_rga(alice_rga_state *s)
+{
+	s->fmode = fmode & 0xC00F;
+	s->fmode_bpl = fetchmode_fmode_bpl;
+	s->fmode_spr = fetchmode_fmode_spr;
+}
+
+static void alice_load_rga(const alice_rga_state *h, uint32_t fields)
+{
+	if (fields & ALICE_COSIM_BIT(rga, fmode)) {
+		FMODE(h->fmode);
+	}
+	if (fields & (ALICE_COSIM_BIT(rga, fmode_bpl) | ALICE_COSIM_BIT(rga, fmode_spr))) {
+		const int bpl = (fields & ALICE_COSIM_BIT(rga, fmode_bpl)) ? h->fmode_bpl : fetchmode_fmode_bpl;
+		const int spr = (fields & ALICE_COSIM_BIT(rga, fmode_spr)) ? h->fmode_spr : fetchmode_fmode_spr;
+		setup_fmodes_delayed(((spr & 3) << 2) | (bpl & 3));
+	}
+}
+
 /* write_rga_alloc() made a DMAL slot (refresh, disk, audio) without allocation (68000 safecpu()
    only): not modelled by the dmaslot (DMA-003) */
 static void alice_cosim_alloc_without_request(void)
@@ -6994,6 +7023,10 @@ static bool alice_cosim_parse_fault(const char *f)
 	if (f[n] != 0 || alice_cosim_fault_cck < 0) {
 		return false;
 	}
+	if (!strcmp(blk, "rga") && !strcmp(fld, "vposr_read")) {
+		alice_cosim_fault_vposr = true;
+		return true;
+	}
 	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
 		if (strcmp(blk, alice_cosim_blocks[b].name)) {
 			continue;
@@ -7052,8 +7085,9 @@ static void alice_cosim_init_env(void)
 }
 
 /* custom_wget_1(): a CPU read of a register in ALICE_COSIM_READS (an address may have several
-   owners), with the value WinUAE returns */
-static void alice_cosim_read(uaecptr addr, uae_u16 v)
+   owners), with the value WinUAE returns; returns the value the CPU sees (rga drive: VPOSR's ID bits
+   are the HDL's) */
+static uae_u16 alice_cosim_read(uaecptr addr, uae_u16 v)
 {
 	const uae_u16 a = (uae_u16)(addr & 0x1fe);
 #define ALICE_HOOK_READ_(ra, sig, b, owned, latency) || a == (ra)
@@ -7061,6 +7095,16 @@ static void alice_cosim_read(uaecptr addr, uae_u16 v)
 		alice_cosim_read_check(a, v, (uae_u16)agnus_hpos, (uae_u16)vpos);
 	}
 #undef ALICE_HOOK_READ_
+	if (a == 0x004 && alice_cosim_modes[ALICE_BLOCK_rga] == ALICE_DRIVE) {
+		int hit = 0;
+		uae_u16 id = alice_cosim_reg_read(0x004, &hit) & 0x7f00;
+		const long long n = (long long)currcycle_cck;
+		if (alice_cosim_fault_vposr && n >= alice_cosim_fault_cck && n - alice_cosim_fault_cck < alice_cosim_fault_count) {
+			id ^= 0x0100;
+		}
+		v = (v & ~0x7f00) | id;
+	}
+	return v;
 }
 
 /* do_cck() entry: refuse the fast mode, remember this CCK's index */
@@ -7835,7 +7879,7 @@ writeonly:
 	}
 #ifdef ALICE_COSIM
 	if (alice_cosim_on && !noput) {
-		alice_cosim_read(addr, (uae_u16)v);
+		v = alice_cosim_read(addr, (uae_u16)v);
 	}
 #endif
 	return v;
