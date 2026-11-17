@@ -6734,6 +6734,7 @@ static int alice_cosim_fault_block = -1;
 static uint32_t alice_cosim_fault_fields;
 static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
 
+static void update_fast_vb(void);
 /* beam: WinUAE's beam state, the fields of ALICE_BEAM_FIELDS */
 static void alice_read_beam(alice_beam_state *b)
 {
