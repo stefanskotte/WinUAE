@@ -248,15 +248,19 @@ static int opentcp(const TCHAR *sername)
 		return 0;
 	}
 	if (connectmode) {
+		int connect_errno = 0;
 		for (struct addrinfo *ai = res; ai && conn_fd < 0; ai = ai->ai_next) {
 			conn_fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-			if (conn_fd >= 0 && connect(conn_fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+			if (conn_fd < 0) {
+				connect_errno = errno;
+			} else if (connect(conn_fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+				connect_errno = errno;	/* before close() can change it */
 				close_fd(&conn_fd);
 			}
 		}
 		freeaddrinfo(res);
 		if (conn_fd < 0) {
-			write_log(_T("SERIAL_TCP: failed to connect to %s:%s: %s\n"), host.c_str(), port.c_str(), strerror(errno));
+			write_log(_T("SERIAL_TCP: failed to connect to %s:%s: %s\n"), host.c_str(), port.c_str(), strerror(connect_errno));
 			return 0;
 		}
 		set_nonblock(conn_fd);
