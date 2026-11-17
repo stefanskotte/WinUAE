@@ -108,6 +108,9 @@ extern void DSKDAT (uae_u16);
 extern uae_u16 DSKDATR (int);
 extern uae_u16 disk_dmal (void);
 extern uaecptr *disk_getpt (void);
+#ifdef ALICE_COSIM
+extern uaecptr *disk_cosim_pt(void);
+#endif
 extern int disk_fifostatus (void);
 extern uae_u16 DSKBYTR_fake(int);
 

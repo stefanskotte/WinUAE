@@ -2650,6 +2650,18 @@ uaecptr audio_getloadpt(int nr)
 	struct audio_channel_data *cdp = audio_channel + nr;
 	return cdp->lc;
 }
+#ifdef ALICE_COSIM
+/* Alice co-simulation (custom.cpp hook, addrgen block): the channel's location and pointer registers, for the
+   compare and the drive load. No side effects (audio_getpt() clears ptx_tofetch and pt bit 0). */
+uaecptr *audio_cosim_lc(int nr)
+{
+	return &audio_channel[nr].lc;
+}
+uaecptr *audio_cosim_pt(int nr)
+{
+	return &audio_channel[nr].pt;
+}
+#endif
 
 void AUDxLCH(int nr, uae_u16 v)
 {

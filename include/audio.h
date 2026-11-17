@@ -26,6 +26,10 @@ uae_u16 audio_dmal (void);
 void audio_state_machine (void);
 uaecptr *audio_getpt(int nr);
 uaecptr audio_getloadpt(int nr);
+#ifdef ALICE_COSIM
+uaecptr *audio_cosim_lc(int nr);
+uaecptr *audio_cosim_pt(int nr);
+#endif
 int init_audio (void);
 void audio_reset (void);
 void update_audio (void);

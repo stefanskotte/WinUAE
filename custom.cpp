@@ -6743,8 +6743,9 @@ void custom_cpuchange(void)
  * error line (dmaslot_alloc_without_request).
  * Block state read at the end of do_cck(): refresh = refptr & 0x1fffff, get_strobe_reg(0/1);
  * dmaslot = rga_pipe[rga_slot_out_offset] (.reg, .type & 0x7ff, .alloc > 0), dmacon & 0x07ff.
- * Drive loads (Ruling 2b-7): refptr; rga_pipe[OUT] .alloc (0/1) and .reg (the type and the DMA
- * pointers stay WinUAE's); dmacon = HDL | (dmacon & 0x6000) (DMACONR()'s BBUSY/BZERO kept; a load
+ * Drive loads (Ruling 2b-7): refptr; rga_pipe[OUT] .alloc (0/1), .reg and .type (plan 2d-1: the type
+ * since the addrgen; a slot that gains CYCLE_AUDIO / CYCLE_DISK without a pointer gets the channel's pointer /
+ * DSKPT as r->p); dmacon = HDL | (dmacon & 0x6000) (DMACONR()'s BBUSY/BZERO kept; a load
  * does not run DMACON()'s side effects). dma_cycle() then sees the loaded alloc.
  * CPU reads (alice_cosim_read()): every custom_wget_1() read of an address in ALICE_COSIM_READS
  * (DMACONR, VPOSR, VHPOSR, HHPOSR) passes its final value (after logical_beam_read()) and WinUAE's position
@@ -6773,6 +6774,18 @@ void custom_cpuchange(void)
  * alice_cosim_frame_start_after_reset(), so the reset precedes it in the model as in WinUAE. Drive loads every copper field but req and mv
  * into cop_state, cop1lc/cop2lc and copcon bit 1, then sets copper_enabled_thisline; WinUAE's copper runs
  * its next slot from the loaded state and custom_wput_copper() performs the HDL's MOVEs.
+ * Address generator (plan 2d-1): block state addrgen = bplpt[], spr[].pt, the audio channels' lc / pt
+ * (audio_cosim_lc/pt(), audio.cpp) and dskpt (disk_cosim_pt(), disk.cpp), each & 0x1FFFFE (the HDL's 21-bit
+ * pointers wrap at 2^21, WinUAE's at 2^32: the masked values agree); bpl1mod/bpl2mod & 0xFFFE; out_pv =
+ * rga_pipe[OUT].pv when its type has CYCLE_BITPLANE, CYCLE_SPRITE, CYCLE_AUDIO or CYCLE_DISK, else 0. The
+ * accessors have no side effects (audio_getpt() / disk_getpt() clear bit 0). Inputs: diw_v0 = (diwstrt >> 8)
+ * & 1 at do_cck() entry (the DIWSTRT bit bitplane_rga_ptmod() reads); ext_ptdat2/3 = (sprdat & 0x1F) << 4 |
+ * (bpldat & 0xF) of rga_pipe[IN] / rga_pipe[first] at the end of do_cck() for a d = 2 / 3 request, bpldat
+ * only with CYCLE_BITPLANE and sprdat only with CYCLE_SPRITE in that request's type. Drive loads every
+ * addrgen field: the pointers and modulos into WinUAE's registers (bits outside 0x1FFFFE kept), out_pv into
+ * rga_pipe[OUT].pv while that slot has a pointer type (after the dmaslot's out_type load). WinUAE's own
+ * address generation (bitplane_rga_ptmod(), handle_rga_out()) still runs. addrgen not off with the dmaslot
+ * off is refused (exit 2; alice_cosim_init() returns -2).
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store); the next
  * end-of-do_cck() step starts from it. Between CCKs (power-up, the 68k RESET instruction:
  * cpureset() runs from the CPU, never inside do_cck() in cycle-exact mode) the model only resets.
@@ -6783,9 +6796,10 @@ void custom_cpuchange(void)
  * eventtab handlers); if it happens, the end-of-do_cck() step and compare are skipped and the shim
  * gets an error line (reset_after_inc_cck), so a test run fails loudly.
  * A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
- * ALICE_COSIM_FAULT=<block>.<field>[,<field>...]@<cck>[+<count>] (test hook): flip bit 0 of those
- * fields (of one block) in the value drive loads into WinUAE at the end of CCK <cck>, for <count>
- * CCKs (default 1); shadow loads nothing. Several fields fault together where one field alone cannot
+ * ALICE_COSIM_FAULT=<block>.<field>[,<field>...][^<hex>]@<cck>[+<count>] (test hook): XOR <hex> (default 1)
+ * into those fields (of one block) in the value drive loads into WinUAE at the end of CCK <cck>, for <count>
+ * CCKs (default 1); shadow loads nothing. Pointers hold no bit 0, so their faults use ^2 (plan 2d-1 D7).
+ * Several fields fault together where one field alone cannot
  * be held by the model (rga.fmode,fmode_bpl: the HDL's fetch width always follows FMODE). rga.vposr_read: flip bit 8 of the ID bits drive substitutes into VPOSR reads during
  * those CCKs. An unknown block or field, or a malformed value, exits 2.
  * At exit stderr gets "alice-cosim: divergences=N errors=M reads=K" (K = CPU reads compared).
@@ -6807,6 +6821,7 @@ static uint32_t alice_cosim_fault_fields;
 static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
 static bool alice_cosim_fault_vposr;	/* ALICE_COSIM_FAULT=rga.vposr_read */
 static char alice_cosim_fault_name[96];	/* <block>.<field>[,<field>...] as given */
+static uint32_t alice_cosim_fault_xor = 1;	/* ^<hex> of ALICE_COSIM_FAULT (plan 2d-1 D7), default 1 */
 
 static void update_fast_vb(void);
 /* beam: WinUAE's beam state, the fields of ALICE_BEAM_FIELDS */
@@ -6926,7 +6941,19 @@ static void alice_load_dmaslot(const alice_dmaslot_state *h, uint32_t fields)
 	if (fields & ALICE_COSIM_BIT(dmaslot, out_reg)) {
 		r->reg = h->out_reg;
 	}
-	/* out_type and the DMA pointers stay WinUAE's until address generation is in the HDL (Ruling 2b-7) */
+	if (fields & ALICE_COSIM_BIT(dmaslot, out_type)) {
+		/* Ruling 2b-7, plan 2d-1 D5: handle_rga_out() branches on the loaded type (its pointer value pv is the
+		   addrgen's out_pv). The pointer identity r->p is not loaded: it follows from the type and the
+		   bpldat/sprdat/auddat selects. A slot that gains CYCLE_AUDIO / CYCLE_DISK without a pointer (only a
+		   fault or a ledger mask can load that) gets its channel's / DSKPT, so handle_rga_out()'s *r->p = pt
+		   has a target. */
+		r->type = (r->type & ~0x7ffu) | (h->out_type & 0x7ff);
+		if ((r->type & CYCLE_AUDIO) && !r->p) {
+			r->p = audio_cosim_pt(r->auddat & 3);
+		} else if ((r->type & CYCLE_DISK) && !r->p) {
+			r->p = disk_cosim_pt();
+		}
+	}
 	if (fields & ALICE_COSIM_BIT(dmaslot, dmacon)) {
 		/* TODO: this bypasses DMACON()'s side effects (custom.cpp:3072 stock: the copper, blitter,
 		   bitplane, sprite and audio state updates on an enable change). It runs today only for an
@@ -7027,6 +7054,75 @@ static void alice_load_copper(const alice_copper_state *h, uint32_t fields)
 	}
 }
 
+/* addrgen (plan 2d-1 D5): the DMA pointers & 0x1FFFFE (CHIP_ADDR_BITS = 21; WinUAE's 32-bit pointers wrap at
+   2^32, the HDL's at 2^21, the masked values agree, D9), the bitplane modulos, and the OUT slot's pv when its
+   type has a pointer (bitplane, sprite, audio, disk), else 0 */
+#define ALICE_COSIM_PT_TYPES (CYCLE_BITPLANE | CYCLE_SPRITE | CYCLE_AUDIO | CYCLE_DISK)
+/* the pointer fields are read and loaded as arrays: consecutive uint32_t members of the registry struct */
+static_assert(offsetof(alice_addrgen_state, bplpt7) - offsetof(alice_addrgen_state, bplpt0) == 7 * sizeof(uint32_t), "bplpt");
+static_assert(offsetof(alice_addrgen_state, sprpt7) - offsetof(alice_addrgen_state, sprpt0) == 7 * sizeof(uint32_t), "sprpt");
+static_assert(offsetof(alice_addrgen_state, audlc3) - offsetof(alice_addrgen_state, audlc0) == 3 * sizeof(uint32_t), "audlc");
+static_assert(offsetof(alice_addrgen_state, audpt3) - offsetof(alice_addrgen_state, audpt0) == 3 * sizeof(uint32_t), "audpt");
+static void alice_read_addrgen(alice_addrgen_state *s)
+{
+	uint32_t *bpl = &s->bplpt0, *sp = &s->sprpt0, *lc = &s->audlc0, *pt = &s->audpt0;
+	for (int i = 0; i < 8; i++) {
+		bpl[i] = bplpt[i] & 0x1ffffe;
+		sp[i] = spr[i].pt & 0x1ffffe;
+	}
+	for (int i = 0; i < 4; i++) {
+		lc[i] = *audio_cosim_lc(i) & 0x1ffffe;
+		pt[i] = *audio_cosim_pt(i) & 0x1ffffe;
+	}
+	s->bpl1mod = (uae_u16)bpl1mod & 0xfffe;
+	s->bpl2mod = (uae_u16)bpl2mod & 0xfffe;
+	s->dskpt = *disk_cosim_pt() & 0x1ffffe;
+	const struct rgabuf *r = &rga_pipe[rga_slot_out_offset];
+	s->out_pv = (r->type & ALICE_COSIM_PT_TYPES) ? (r->pv & 0x1ffffe) : 0;
+}
+
+/* drive: the HDL's pointers into WinUAE's registers (WinUAE's bits outside 0x1FFFFE kept), the modulos, and the
+   OUT slot's pv while that slot has a pointer type (the dmaslot's out_type load runs first, registry order);
+   handle_rga_out() then fetches from and writes back that pv. */
+static void alice_cosim_load_ptr(uaecptr *p, uint32_t v)
+{
+	*p = (*p & ~0x1ffffeu) | (v & 0x1ffffe);
+}
+
+static void alice_load_addrgen(const alice_addrgen_state *h, uint32_t fields)
+{
+	const uint32_t *bpl = &h->bplpt0, *sp = &h->sprpt0, *lc = &h->audlc0, *pt = &h->audpt0;
+	for (int i = 0; i < 8; i++) {
+		if (fields & (1u << (alice_addrgen_field::bplpt0 + i))) {
+			alice_cosim_load_ptr(&bplpt[i], bpl[i]);
+		}
+		if (fields & (1u << (alice_addrgen_field::sprpt0 + i))) {
+			alice_cosim_load_ptr(&spr[i].pt, sp[i]);
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		if (fields & (1u << (alice_addrgen_field::audlc0 + i))) {
+			alice_cosim_load_ptr(audio_cosim_lc(i), lc[i]);
+		}
+		if (fields & (1u << (alice_addrgen_field::audpt0 + i))) {
+			alice_cosim_load_ptr(audio_cosim_pt(i), pt[i]);
+		}
+	}
+	if (fields & ALICE_COSIM_BIT(addrgen, bpl1mod)) {
+		bpl1mod = (uae_s16)(h->bpl1mod & 0xfffe);
+	}
+	if (fields & ALICE_COSIM_BIT(addrgen, bpl2mod)) {
+		bpl2mod = (uae_s16)(h->bpl2mod & 0xfffe);
+	}
+	if (fields & ALICE_COSIM_BIT(addrgen, dskpt)) {
+		alice_cosim_load_ptr(disk_cosim_pt(), h->dskpt);
+	}
+	struct rgabuf *r = &rga_pipe[rga_slot_out_offset];
+	if ((fields & ALICE_COSIM_BIT(addrgen, out_pv)) && (r->type & ALICE_COSIM_PT_TYPES)) {
+		r->pv = (r->pv & ~0x1ffffeu) | (h->out_pv & 0x1ffffe);
+	}
+}
+
 /* generate_dma_requests(), right before the copper call (whether or not copper_enabled_thisline is
    set): the copper's per-CCK inputs. cop_dma = is_copper_dma(true) without clearing the pending flag. */
 static void alice_cosim_copper_inputs(void)
@@ -7092,13 +7188,13 @@ struct alice_cosim_block {
 	int nfields;
 	void (*read)(alice_cck_state *s);
 	uint32_t (*diff)(const alice_cck_state *a, const alice_cck_state *b);	/* fields that differ */
-	void (*flip)(alice_cck_state *s, uint32_t fields);			/* bit 0 of these fields */
+	void (*flip)(alice_cck_state *s, uint32_t fields);			/* XOR alice_cosim_fault_xor into these fields */
 	void (*load)(const alice_cck_state *s, uint32_t fields);
 	uint32_t (*resync)(const alice_resync *r);
 };
 #define ALICE_HOOK_NAME_(t, f) #f,
 #define ALICE_HOOK_DIFF_(t, f) if (x->f != y->f) { m |= bit; } bit <<= 1;
-#define ALICE_HOOK_FLIP_(t, f) if (fields & bit) { s->f ^= 1; } bit <<= 1;
+#define ALICE_HOOK_FLIP_(t, f) if (fields & bit) { s->f ^= (t)alice_cosim_fault_xor; } bit <<= 1;
 #define ALICE_HOOK_BLOCK_(b, FIELDS) \
 	static const char *const alice_hook_fields_##b[] = { FIELDS(ALICE_HOOK_NAME_) }; \
 	static void alice_hook_read_##b(alice_cck_state *s) { alice_read_##b(&s->b); } \
@@ -7144,15 +7240,31 @@ static void alice_cosim_refuse(void)
 	_exit(3);
 }
 
-/* ALICE_COSIM_FAULT=<block>.<field>[,<field>...]@<cck>[+<count>]; false on any error */
+/* ALICE_COSIM_FAULT=<block>.<field>[,<field>...][^<hex>]@<cck>[+<count>]; false on any error */
 static bool alice_cosim_parse_fault(const char *f)
 {
 	char blk[32], flds[64];
 	int n = 0;
-	if (sscanf(f, "%31[a-z0-9_].%63[a-z0-9_,]@%lld%n", blk, flds, &alice_cosim_fault_cck, &n) != 3) {
+	if (sscanf(f, "%31[a-z0-9_].%63[a-z0-9_,]%n", blk, flds, &n) != 2) {
 		return false;
 	}
 	snprintf(alice_cosim_fault_name, sizeof alice_cosim_fault_name, "%s.%s", blk, flds);
+	alice_cosim_fault_xor = 1;
+	if (f[n] == '^') {
+		unsigned x = 0;
+		int m = 0;
+		if (sscanf(f + n + 1, "%x%n", &x, &m) != 1 || !x || f[n + 1] == '-' || f[n + 1] == '+') {
+			return false;
+		}
+		alice_cosim_fault_xor = x;
+		n += 1 + m;
+		snprintf(alice_cosim_fault_name, sizeof alice_cosim_fault_name, "%s.%s^%x", blk, flds, x);
+	}
+	int m = 0;
+	if (f[n] != '@' || sscanf(f + n + 1, "%lld%n", &alice_cosim_fault_cck, &m) != 1) {
+		return false;
+	}
+	n += 1 + m;
 	alice_cosim_fault_count = 1;
 	if (f[n] == '+') {
 		int m = 0;
@@ -7220,9 +7332,17 @@ static void alice_cosim_init_env(void)
 		alice_cosim_finish();
 		return;
 	}
+	/* plan 2d-1 D6: the addrgen takes the dmaslot's pipe positions within the step (alice_cosim_init()
+	   already returns -2 for this; kept here so the hook never runs it) */
+	if (alice_cosim_modes[ALICE_BLOCK_addrgen] != ALICE_OFF && alice_cosim_modes[ALICE_BLOCK_dmaslot] == ALICE_OFF) {
+		fprintf(stderr, "alice-cosim: addrgen needs the dmaslot not off (ALICE_COSIM=%s)\n", modes);
+		alice_cosim_finish();
+		fflush(NULL);
+		_exit(2);
+	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
-		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>[,<field>...]@<cck>[+<count>], "
+		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>[,<field>...][^<hex>]@<cck>[+<count>], "
 			"a block and fields of the registry)\n", f);
 		fflush(NULL);
 		_exit(2);
@@ -7275,6 +7395,8 @@ static void alice_cosim_cck_entry(void)
 	/* D1: the word the copper slot executing in this CCK reads (process_copper(), custom.cpp:9094 stock),
 	   at the HDL's address, before handle_rga_out() */
 	alice_cosim_in.chip_data = chipmem_wget_indirect(alice_cosim_bus_addr());
+	/* plan 2d-1 D4: the DIWSTRT bit bitplane_rga_ptmod() reads (custom.cpp:9411 stock), as do_cck() starts */
+	alice_cosim_in.diw_v0 = (diwstrt >> 8) & 1;
 }
 
 /* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
@@ -7297,6 +7419,17 @@ static void alice_cosim_cck_end(void)
 	for (int d = 0; d < 3; d++) {
 		if ((alice_cosim_in.ext_valid & (1u << d)) && rga_pipe[dpos[d]].alloc <= 0) {
 			alice_cosim_in.ext_noalloc |= 1u << d;
+		}
+	}
+	/* plan 2d-1 D4: the pointer selects of the d = 2 (IN) and d = 3 (first) requests; bpldat / sprdat only
+	   with that request's type, clear_rga() leaves them (custom.cpp:793-802 stock) */
+	const uint16_t etype[2] = { alice_cosim_in.ext_type2, alice_cosim_in.ext_type3 };
+	uint16_t *eptdat[2] = { &alice_cosim_in.ext_ptdat2, &alice_cosim_in.ext_ptdat3 };
+	for (int d = 1; d < 3; d++) {
+		if (alice_cosim_in.ext_valid & (1u << d)) {
+			const struct rgabuf *r = &rga_pipe[dpos[d]];
+			*eptdat[d - 1] = (uint16_t)((((etype[d - 1] & CYCLE_SPRITE) ? r->sprdat & 0x1f : 0) << 4) |
+				((etype[d - 1] & CYCLE_BITPLANE) ? r->bpldat & 0xf : 0));
 		}
 	}
 	alice_cosim_step(alice_cosim_cck_index, &alice_cosim_in, &hdl);

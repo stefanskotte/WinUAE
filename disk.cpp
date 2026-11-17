@@ -5220,6 +5220,14 @@ uaecptr *disk_getpt(void)
 	dskpt &= ~1;
 	return &dskpt;
 }
+#ifdef ALICE_COSIM
+/* Alice co-simulation (custom.cpp hook, addrgen block): DSKPT for the compare and the drive load, without
+   disk_getpt()'s side effect (clearing bit 0). */
+uaecptr *disk_cosim_pt(void)
+{
+	return &dskpt;
+}
+#endif
 
 void DSKPTH(uae_u16 v)
 {
