@@ -179,10 +179,13 @@ static void tcp_disconnect(void)
 	}
 }
 
-static bool parse_tcp_spec(const TCHAR *spec, std::string *host, std::string *port, bool *waitmode)
+/* TCP://[host:]port[/wait|/connect]: listen (wait: until a client connects), or with /connect be the
+   client of a listening host:port (the caller keeps the port, e.g. a capture harness: no race for it) */
+static bool parse_tcp_spec(const TCHAR *spec, std::string *host, std::string *port, bool *waitmode, bool *connectmode)
 {
 	std::string s = spec ? spec : "";
 	*waitmode = false;
+	*connectmode = false;
 	if (s.compare(0, 2, "//") == 0) {
 		s.erase(0, 2);
 	}
@@ -192,6 +195,8 @@ static bool parse_tcp_spec(const TCHAR *spec, std::string *host, std::string *po
 		s.erase(slash);
 		if (!strcasecmp(opt.c_str(), "wait")) {
 			*waitmode = true;
+		} else if (!strcasecmp(opt.c_str(), "connect")) {
+			*connectmode = true;
 		}
 	}
 	*host = "127.0.0.1";
@@ -228,19 +233,40 @@ static int opentcp(const TCHAR *sername)
 {
 	std::string host;
 	std::string port;
-	bool waitmode = false;
-	parse_tcp_spec(sername, &host, &port, &waitmode);
+	bool waitmode = false, connectmode = false;
+	parse_tcp_spec(sername, &host, &port, &waitmode, &connectmode);
 
 	struct addrinfo hints;
 	memset(&hints, 0, sizeof hints);
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_flags = AI_PASSIVE;
+	hints.ai_flags = connectmode ? 0 : AI_PASSIVE;
 	struct addrinfo *res = NULL;
 	int err = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
 	if (err) {
 		write_log(_T("SERIAL_TCP: getaddrinfo(%s:%s) failed: %s\n"), host.c_str(), port.c_str(), gai_strerror(err));
 		return 0;
+	}
+	if (connectmode) {
+		for (struct addrinfo *ai = res; ai && conn_fd < 0; ai = ai->ai_next) {
+			conn_fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+			if (conn_fd >= 0 && connect(conn_fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+				close_fd(&conn_fd);
+			}
+		}
+		freeaddrinfo(res);
+		if (conn_fd < 0) {
+			write_log(_T("SERIAL_TCP: failed to connect to %s:%s: %s\n"), host.c_str(), port.c_str(), strerror(errno));
+			return 0;
+		}
+		set_nonblock(conn_fd);
+		int one = 1;
+		setsockopt(conn_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+		telnet_iac = false;
+		telnet_skip = 0;
+		tcpserial = true;
+		write_log(_T("SERIAL_TCP: connected to %s:%s\n"), host.c_str(), port.c_str());
+		return 1;
 	}
 	for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
 		listen_fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
