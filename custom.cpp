@@ -723,9 +723,17 @@ static void write_rga_update(struct rgabuf *r, uae_u32 *p)
 	}
 }
 
+#ifdef ALICE_COSIM
+static void alice_cosim_rga_write(int slot, int type, uae_u16 v);
+static void alice_cosim_alloc_without_request(void);
+#endif
+
 struct rgabuf *write_rga(int slot, int type, uae_u16 v, uae_u32 *p)
 {
 	struct rgabuf *r = &rga_pipe[(slot + rga_slot_first_offset) & 3];
+#ifdef ALICE_COSIM
+	alice_cosim_rga_write(slot, type, v);
+#endif
 
 	bool strobe = (v >= 0x38 && v < 0x40) || v == 0x1fe;
 
@@ -753,6 +761,9 @@ static struct rgabuf *write_rga_alloc(int slot, int type, uae_u16 v, uae_u32 *p,
 	if (!alloc) {
 		if (safecpu()) {
 			r->alloc = -1;
+#ifdef ALICE_COSIM
+			alice_cosim_alloc_without_request();
+#endif
 #ifdef DEBUGGER
 			record_dma_event(DMA_EVENT_SPECIAL);
 #endif
@@ -6686,7 +6697,7 @@ void custom_cpuchange(void)
  *
  * Co-simulation, compiled only with -DWINUAE_UNIX_ALICE_COSIM_DIR=<ralice-hdl repo>
  * (ALICE_COSIM=1, links <repo>/cosim/build/libalice_cosim.a, API in <repo>/cosim/alice_cosim.h):
- *   ALICE_COSIM=beam:shadow|beam:drive  block modes; unset or every block off = stock behaviour
+ *   ALICE_COSIM=beam:shadow,refresh:drive,...  block modes (blocks of the registry); unset or every block off = stock behaviour
  *   ALICE_COSIM_LEDGER=path             divergence ledger (default <repo>/sim/divergences.yaml)
  *   ALICE_COSIM_REPORT=path             JSON-lines divergence report (default: none)
  * The blocks are those of the registry in alice_cosim.h (ALICE_COSIM_BLOCKS); each has a
@@ -6700,8 +6711,26 @@ void custom_cpuchange(void)
  * drive, the HDL's value of every field that differs from WinUAE's and is not in the re-sync mask
  * the compare returns (the unledgered divergences, re-synced in the model from WinUAE) is loaded
  * into WinUAE; WinUAE keeps its own value for the masked fields.
+ * Per-CCK inputs (alice_cck_inputs, ALICE_COSIM_INPUTS), collected during do_cck() and passed to the
+ * step: dmal = paula_dmal_shifter & 1 after generate_dmal() (the pin handle_dmal() sampled in this
+ * CCK); bbusy/bzero = the bits DMACONR() would set (blit_busy(true), blt_info.blitzero), read without
+ * its side effect; ext_* = every write_rga() of this CCK whose type is not one of the dmaslot's own
+ * DMAL slots (refresh, strobe, disk, audio): copper, bitplane, sprite, UHRES, blitter. Its delay is
+ * d = 2 - slot + (shift_rga() of this CCK done ? 1 : 0) (the request executes d CCKs after this
+ * step: RGA_SLOT_IN before shift_rga is d = 1, RGA_SLOT_BPL before it d = 2, after it d = 3); requests
+ * with the same d merge as write_rga() merges them (codes AND, types OR). A d outside 1..3, or a
+ * write_rga() outside do_cck(), is an error line (ext_delay). ext_noalloc bit d-1: that slot's
+ * alloc is <= 0 at the end of do_cck(): its caller set it after write_rga() (blitter idle cycles
+ * alloc = -1, copper dummy cycle -2, sprite switched on at its decision cycle 0), so the CPU may take
+ * it. A DMAL slot made without allocation by write_rga_alloc() (68000 safecpu() only, DMA-003) is an
+ * error line (dmaslot_alloc_without_request).
+ * Block state read at the end of do_cck(): refresh = refptr & 0x1fffff, get_strobe_reg(0/1);
+ * dmaslot = rga_pipe[rga_slot_out_offset] (.reg, .type & 0x7ff, .alloc > 0), dmacon & 0x07ff.
+ * Drive loads (Ruling 2b-7): refptr; rga_pipe[OUT] .alloc (0/1) and .reg (the type and the DMA
+ * pointers stay WinUAE's); dmacon = HDL | (dmacon & 0x6000) (DMACONR()'s BBUSY/BZERO kept; a load
+ * does not run DMACON()'s side effects). dma_cycle() then sees the loaded alloc.
  * CPU reads (alice_cosim_read()): every custom_wget_1() read of an address in ALICE_COSIM_READS
- * (VPOSR, VHPOSR, HHPOSR) passes its final value (after logical_beam_read()) and WinUAE's position
+ * (DMACONR, VPOSR, VHPOSR, HHPOSR) passes its final value (after logical_beam_read()) and WinUAE's position
  * to alice_cosim_read_check(); the shim compares it with the HDL's register `latency` CCKs later.
  * drive substitutes no read values (WinUAE's beam state is already the HDL's).
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store); the next
@@ -6730,6 +6759,8 @@ static alice_mode alice_cosim_modes[ALICE_BLOCK_COUNT];
 static uint64_t alice_cosim_cck_index;	/* CCK of the running do_cck() */
 static bool alice_cosim_in_cck;		/* between do_cck() entry and end */
 static bool alice_cosim_skip_step;	/* reset after inc_cck() in this do_cck() (an error) */
+static alice_cck_inputs alice_cosim_in;	/* inputs of the running do_cck() */
+static bool alice_cosim_shifted;	/* shift_rga() of the running do_cck() done */
 static int alice_cosim_fault_block = -1;
 static uint32_t alice_cosim_fault_fields;
 static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
@@ -6810,6 +6841,79 @@ static void alice_load_beam(const alice_beam_state *h, uint32_t fields)
 		update_fast_vb();	/* vb_fast = equ || vb, as the other P_VE writers keep it */
 	}
 	/* vb_strobe is compare-only: nothing to load (the registers that drive it are the vblank ones) */
+}
+
+/* refresh: the fields of ALICE_REFRESH_FIELDS */
+static void alice_read_refresh(alice_refresh_state *s)
+{
+	s->refptr = refptr & 0x1fffff;
+	s->strobe0 = get_strobe_reg(0);
+	s->strobe1 = get_strobe_reg(1);
+}
+
+static void alice_load_refresh(const alice_refresh_state *h, uint32_t fields)
+{
+	if (fields & ALICE_COSIM_BIT(refresh, refptr)) {
+		refptr = h->refptr & 0x1fffff;
+	}
+	/* strobe0/strobe1 are compare-only (get_strobe_reg() is made of the beam state) */
+}
+
+/* dmaslot: the fields of ALICE_DMASLOT_FIELDS; the slot in OUT executes in the next CCK */
+static void alice_read_dmaslot(alice_dmaslot_state *s)
+{
+	const struct rgabuf *r = &rga_pipe[rga_slot_out_offset];
+	s->out_reg = r->reg;
+	s->out_type = r->type & 0x7ff;
+	s->out_alloc = r->alloc > 0 ? 1 : 0;
+	s->dmacon = dmacon & 0x07ff;
+}
+
+static void alice_load_dmaslot(const alice_dmaslot_state *h, uint32_t fields)
+{
+	struct rgabuf *r = &rga_pipe[rga_slot_out_offset];
+	if (fields & ALICE_COSIM_BIT(dmaslot, out_alloc)) {
+		r->alloc = h->out_alloc ? 1 : 0;
+	}
+	if (fields & ALICE_COSIM_BIT(dmaslot, out_reg)) {
+		r->reg = h->out_reg;
+	}
+	/* out_type and the DMA pointers stay WinUAE's until address generation is in the HDL (Ruling 2b-7) */
+	if (fields & ALICE_COSIM_BIT(dmaslot, dmacon)) {
+		dmacon = (h->dmacon & 0x07ff) | (dmacon & 0x6000);
+	}
+}
+
+/* write_rga_alloc() made a DMAL slot (refresh, disk, audio) without allocation (68000 safecpu()
+   only): not modelled by the dmaslot (DMA-003) */
+static void alice_cosim_alloc_without_request(void)
+{
+	if (alice_cosim_on) {
+		alice_cosim_error("dmaslot_alloc_without_request", alice_cosim_cck_index);
+	}
+}
+
+/* write_rga(): a slot request of another block for the dmaslot's ext_* inputs (see the header) */
+static void alice_cosim_rga_write(int slot, int type, uae_u16 v)
+{
+	if (!alice_cosim_on || (type & (CYCLE_REFRESH | CYCLE_STROBE | CYCLE_DISK | CYCLE_AUDIO))) {
+		return;
+	}
+	const int d = 2 - slot + (alice_cosim_shifted ? 1 : 0);
+	if (!alice_cosim_in_cck || d < 1 || d > 3) {
+		alice_cosim_error("ext_delay", alice_cosim_cck_index);
+		return;
+	}
+	const unsigned bit = 1u << (d - 1);
+	uint16_t *treg = d == 1 ? &alice_cosim_in.ext_reg1 : d == 2 ? &alice_cosim_in.ext_reg2 : &alice_cosim_in.ext_reg3;
+	uint16_t *ttype = d == 1 ? &alice_cosim_in.ext_type1 : d == 2 ? &alice_cosim_in.ext_type2 : &alice_cosim_in.ext_type3;
+	if (!(alice_cosim_in.ext_valid & bit)) {
+		*treg = 0x1fe;
+		*ttype = 0;
+	}
+	alice_cosim_in.ext_valid |= bit;
+	*treg &= v;
+	*ttype |= type & 0x7ff;
 }
 
 /* block table, generated from the registry */
@@ -6967,6 +7071,8 @@ static void alice_cosim_cck_entry(void)
 	}
 	alice_cosim_cck_index = (uint64_t)currcycle_cck;
 	alice_cosim_in_cck = true;
+	alice_cosim_shifted = false;
+	memset(&alice_cosim_in, 0, sizeof alice_cosim_in);
 }
 
 /* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
@@ -6980,7 +7086,18 @@ static void alice_cosim_cck_end(void)
 	}
 	alice_cck_state hdl, w;
 	alice_resync resync;
-	alice_cosim_step(alice_cosim_cck_index, &hdl);
+	alice_cosim_in.dmal = (paula_dmal_shifter & 1) ? 1 : 0;	/* handle_dmal()'s & 2, shifted since */
+	alice_cosim_in.bbusy = blit_busy(true) ? 1 : 0;		/* DMACONR(), custom.cpp:2317-2321 stock */
+	alice_cosim_in.bzero = blt_info.blitzero ? 1 : 0;
+	/* requests the caller left without allocation (alloc <= 0 after write_rga()); after shift_rga()
+	   the d = 1, 2, 3 slots are OUT, IN and the first (BPL) position */
+	const uae_u32 dpos[3] = { rga_slot_out_offset, rga_slot_in_offset, rga_slot_first_offset };
+	for (int d = 0; d < 3; d++) {
+		if ((alice_cosim_in.ext_valid & (1u << d)) && rga_pipe[dpos[d]].alloc <= 0) {
+			alice_cosim_in.ext_noalloc |= 1u << d;
+		}
+	}
+	alice_cosim_step(alice_cosim_cck_index, &alice_cosim_in, &hdl);
 	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
 		alice_cosim_blocks[b].read(&w);
 	}
@@ -7031,7 +7148,7 @@ static void alice_hook_reset(bool hardreset)
 		if (alice_cosim_in_cck) {
 			/* part-way through do_cck(): step the model through this CCK first (not compared) */
 			alice_cck_state discard;
-			alice_cosim_step(alice_cosim_cck_index, &discard);
+			alice_cosim_step(alice_cosim_cck_index, NULL, &discard);
 			alice_cosim_skip_step = (uint64_t)currcycle_cck != alice_cosim_cck_index;	/* after inc_cck() */
 			where = alice_cosim_skip_step ? "in do_cck after inc_cck" : "in do_cck before inc_cck";
 			if (alice_cosim_skip_step) {
@@ -12832,6 +12949,9 @@ static void do_cck(bool docycles)
 	handle_pipelined_custom_write(false);
 
 	shift_rga();
+#ifdef ALICE_COSIM
+	alice_cosim_shifted = true;
+#endif
 
 	if (custom_fastmode <= 0) {
 		generate_dmal();
