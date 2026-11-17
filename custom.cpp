@@ -6750,9 +6750,10 @@ void custom_cpuchange(void)
  * eventtab handlers); if it happens, the end-of-do_cck() step and compare are skipped and the shim
  * gets an error line (reset_after_inc_cck), so a test run fails loudly.
  * A config that is not cycle-exact, or the fast chipset mode, is refused (exit 3).
- * ALICE_COSIM_FAULT=<block>.<field>@<cck>[+<count>] (test hook): flip bit 0 of that field in the
- * value drive loads into WinUAE at the end of CCK <cck>, for <count> CCKs (default 1); shadow
- * loads nothing. rga.vposr_read: flip bit 8 of the ID bits drive substitutes into VPOSR reads during
+ * ALICE_COSIM_FAULT=<block>.<field>[,<field>...]@<cck>[+<count>] (test hook): flip bit 0 of those
+ * fields (of one block) in the value drive loads into WinUAE at the end of CCK <cck>, for <count>
+ * CCKs (default 1); shadow loads nothing. Several fields fault together where one field alone cannot
+ * be held by the model (rga.fmode,fmode_bpl: the HDL's fetch width always follows FMODE). rga.vposr_read: flip bit 8 of the ID bits drive substitutes into VPOSR reads during
  * those CCKs. An unknown block or field, or a malformed value, exits 2.
  * At exit stderr gets "alice-cosim: divergences=N errors=M reads=K" (K = CPU reads compared).
  */
@@ -6773,6 +6774,7 @@ static int alice_cosim_fault_block = -1;
 static uint32_t alice_cosim_fault_fields;
 static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
 static bool alice_cosim_fault_vposr;	/* ALICE_COSIM_FAULT=rga.vposr_read */
+static char alice_cosim_fault_name[96];	/* <block>.<field>[,<field>...] as given */
 
 static void update_fast_vb(void);
 /* beam: WinUAE's beam state, the fields of ALICE_BEAM_FIELDS */
@@ -6889,6 +6891,10 @@ static void alice_load_dmaslot(const alice_dmaslot_state *h, uint32_t fields)
 	}
 	/* out_type and the DMA pointers stay WinUAE's until address generation is in the HDL (Ruling 2b-7) */
 	if (fields & ALICE_COSIM_BIT(dmaslot, dmacon)) {
+		/* TODO: this bypasses DMACON()'s side effects (custom.cpp:3072 stock: the copper, blitter,
+		   bitplane, sprite and audio state updates on an enable change). It runs today only for an
+		   ALICE_COSIM_FAULT (unledgered divergences fall back, nothing masks dmacon). Load through
+		   DMACON() (or replay its side effects) before any ledger entry ever masks dmacon. */
 		dmacon = (h->dmacon & 0x07ff) | (dmacon & 0x6000);
 	}
 }
@@ -7004,14 +7010,15 @@ static void alice_cosim_refuse(void)
 	_exit(3);
 }
 
-/* ALICE_COSIM_FAULT=<block>.<field>@<cck>[+<count>]; false on any error */
+/* ALICE_COSIM_FAULT=<block>.<field>[,<field>...]@<cck>[+<count>]; false on any error */
 static bool alice_cosim_parse_fault(const char *f)
 {
-	char blk[32], fld[32];
+	char blk[32], flds[64];
 	int n = 0;
-	if (sscanf(f, "%31[a-z0-9_].%31[a-z0-9_]@%lld%n", blk, fld, &alice_cosim_fault_cck, &n) != 3) {
+	if (sscanf(f, "%31[a-z0-9_].%63[a-z0-9_,]@%lld%n", blk, flds, &alice_cosim_fault_cck, &n) != 3) {
 		return false;
 	}
+	snprintf(alice_cosim_fault_name, sizeof alice_cosim_fault_name, "%s.%s", blk, flds);
 	alice_cosim_fault_count = 1;
 	if (f[n] == '+') {
 		int m = 0;
@@ -7023,7 +7030,7 @@ static bool alice_cosim_parse_fault(const char *f)
 	if (f[n] != 0 || alice_cosim_fault_cck < 0) {
 		return false;
 	}
-	if (!strcmp(blk, "rga") && !strcmp(fld, "vposr_read")) {
+	if (!strcmp(blk, "rga") && !strcmp(flds, "vposr_read")) {
 		alice_cosim_fault_vposr = true;
 		return true;
 	}
@@ -7031,13 +7038,23 @@ static bool alice_cosim_parse_fault(const char *f)
 		if (strcmp(blk, alice_cosim_blocks[b].name)) {
 			continue;
 		}
-		for (int i = 0; i < alice_cosim_blocks[b].nfields; i++) {
-			if (!strcmp(fld, alice_cosim_blocks[b].fields[i])) {
-				alice_cosim_fault_block = b;
-				alice_cosim_fault_fields = 1u << i;
-				return true;
+		uint32_t fields = 0;
+		for (char *save = NULL, *fld = strtok_r(flds, ",", &save); fld; fld = strtok_r(NULL, ",", &save)) {
+			int i = 0;
+			while (i < alice_cosim_blocks[b].nfields && strcmp(fld, alice_cosim_blocks[b].fields[i])) {
+				i++;
 			}
+			if (i == alice_cosim_blocks[b].nfields) {
+				return false;
+			}
+			fields |= 1u << i;
 		}
+		if (!fields) {
+			return false;
+		}
+		alice_cosim_fault_block = b;
+		alice_cosim_fault_fields = fields;
+		return true;
 	}
 	return false;
 }
@@ -7071,8 +7088,8 @@ static void alice_cosim_init_env(void)
 	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
-		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>@<cck>[+<count>], "
-			"a block and field of the registry)\n", f);
+		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>[,<field>...]@<cck>[+<count>], "
+			"a block and fields of the registry)\n", f);
 		fflush(NULL);
 		_exit(2);
 	}
@@ -7150,8 +7167,7 @@ static void alice_cosim_cck_end(void)
 	const bool fault = alice_cosim_fault_block >= 0 && n >= alice_cosim_fault_cck &&
 		n - alice_cosim_fault_cck < alice_cosim_fault_count;
 	if (fault && n == alice_cosim_fault_cck) {
-		fprintf(stderr, "alice-cosim: fault %s.%s at cck %lld\n", alice_cosim_blocks[alice_cosim_fault_block].name,
-			alice_cosim_blocks[alice_cosim_fault_block].fields[__builtin_ctz(alice_cosim_fault_fields)], n);
+		fprintf(stderr, "alice-cosim: fault %s at cck %lld\n", alice_cosim_fault_name, n);
 	}
 	for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
 		if (alice_cosim_modes[b] != ALICE_DRIVE) {
