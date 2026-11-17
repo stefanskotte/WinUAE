@@ -6801,7 +6801,8 @@ void custom_cpuchange(void)
  * CCKs (default 1); shadow loads nothing. Pointers hold no bit 0, so their faults use ^2 (plan 2d-1 D7).
  * Several fields fault together where one field alone cannot
  * be held by the model (rga.fmode,fmode_bpl: the HDL's fetch width always follows FMODE). rga.vposr_read: flip bit 8 of the ID bits drive substitutes into VPOSR reads during
- * those CCKs. An unknown block or field, or a malformed value, exits 2.
+ * those CCKs. An unknown block or field, a malformed value, or a mask with bits beyond a faulted field's type
+ * width (beam.hpos^100: hpos is 8 bits) exits 2.
  * At exit stderr gets "alice-cosim: divergences=N errors=M reads=K" (K = CPU reads compared).
  */
 static int alice_harness_frames_limit = -1;
@@ -7189,14 +7190,17 @@ struct alice_cosim_block {
 	void (*read)(alice_cck_state *s);
 	uint32_t (*diff)(const alice_cck_state *a, const alice_cck_state *b);	/* fields that differ */
 	void (*flip)(alice_cck_state *s, uint32_t fields);			/* XOR alice_cosim_fault_xor into these fields */
+	const unsigned char *widths;						/* each field's type width in bits */
 	void (*load)(const alice_cck_state *s, uint32_t fields);
 	uint32_t (*resync)(const alice_resync *r);
 };
 #define ALICE_HOOK_NAME_(t, f) #f,
 #define ALICE_HOOK_DIFF_(t, f) if (x->f != y->f) { m |= bit; } bit <<= 1;
 #define ALICE_HOOK_FLIP_(t, f) if (fields & bit) { s->f ^= (t)alice_cosim_fault_xor; } bit <<= 1;
+#define ALICE_HOOK_WIDTH_(t, f) (unsigned char)(8 * sizeof(t)),
 #define ALICE_HOOK_BLOCK_(b, FIELDS) \
 	static const char *const alice_hook_fields_##b[] = { FIELDS(ALICE_HOOK_NAME_) }; \
+	static const unsigned char alice_hook_widths_##b[] = { FIELDS(ALICE_HOOK_WIDTH_) }; \
 	static void alice_hook_read_##b(alice_cck_state *s) { alice_read_##b(&s->b); } \
 	static uint32_t alice_hook_diff_##b(const alice_cck_state *a, const alice_cck_state *c) \
 	{ const alice_##b##_state *x = &a->b, *y = &c->b; uint32_t m = 0, bit = 1; FIELDS(ALICE_HOOK_DIFF_) (void)bit; return m; } \
@@ -7207,10 +7211,11 @@ struct alice_cosim_block {
 ALICE_COSIM_BLOCKS(ALICE_HOOK_BLOCK_)
 #define ALICE_HOOK_ENTRY_(b, FIELDS) { #b, alice_hook_fields_##b, \
 	(int)(sizeof(alice_hook_fields_##b) / sizeof(alice_hook_fields_##b[0])), alice_hook_read_##b, \
-	alice_hook_diff_##b, alice_hook_flip_##b, alice_hook_load_##b, alice_hook_resync_##b },
+	alice_hook_diff_##b, alice_hook_flip_##b, alice_hook_widths_##b, alice_hook_load_##b, alice_hook_resync_##b },
 static const struct alice_cosim_block alice_cosim_blocks[ALICE_BLOCK_COUNT] = { ALICE_COSIM_BLOCKS(ALICE_HOOK_ENTRY_) };
 #undef ALICE_HOOK_ENTRY_
 #undef ALICE_HOOK_BLOCK_
+#undef ALICE_HOOK_WIDTH_
 #undef ALICE_HOOK_FLIP_
 #undef ALICE_HOOK_DIFF_
 #undef ALICE_HOOK_NAME_
@@ -7267,7 +7272,7 @@ static bool alice_cosim_parse_fault(const char *f)
 	n += 1 + m;
 	alice_cosim_fault_count = 1;
 	if (f[n] == '+') {
-		int m = 0;
+		m = 0;
 		if (sscanf(f + n + 1, "%lld%n", &alice_cosim_fault_count, &m) != 1 || alice_cosim_fault_count < 1) {
 			return false;
 		}
@@ -7291,6 +7296,10 @@ static bool alice_cosim_parse_fault(const char *f)
 				i++;
 			}
 			if (i == alice_cosim_blocks[b].nfields) {
+				return false;
+			}
+			/* the XOR mask must fit the field's type: ALICE_HOOK_FLIP_ would drop the bits above it */
+			if (alice_cosim_blocks[b].widths[i] < 32 && (alice_cosim_fault_xor >> alice_cosim_blocks[b].widths[i])) {
 				return false;
 			}
 			fields |= 1u << i;
