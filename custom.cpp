@@ -726,6 +726,10 @@ static void write_rga_update(struct rgabuf *r, uae_u32 *p)
 #ifdef ALICE_COSIM
 static void alice_cosim_rga_write(int slot, int type, uae_u16 v);
 static void alice_cosim_alloc_without_request(void);
+static bool alice_cosim_on;		/* initialised, some block not off */
+static bool alice_cosim_copper_hdl;	/* copper block not off: its requests and MOVEs come from the HDL */
+static uae_u8 alice_cosim_cop_req;	/* copper block req of this CCK (alloc_copper_cycle/_dummy) */
+static uae_u32 alice_cosim_cop_mv;	/* copper block mv of this CCK (custom_wput_copper) */
 #endif
 
 struct rgabuf *write_rga(int slot, int type, uae_u16 v, uae_u32 *p)
@@ -4328,6 +4332,10 @@ static void custom_wput_copper(uaecptr pt, uaecptr addr, uae_u32 value, int noge
 	copper_access = 1;
 	int reg = addr & 0x1fe;
 	int c = get_reg_chip(reg);
+#ifdef ALICE_COSIM
+	/* copper block mv: this CCK's MOVE (reg, value) */
+	alice_cosim_cop_mv = 0x80000000u | ((uae_u32)reg << 16) | (value & 0xffff);
+#endif
 	if (c & 1) {
 		custom_wput_1(addr, value, 1 | 0x8000);
 	}
@@ -6740,6 +6748,20 @@ void custom_cpuchange(void)
  * fetchmode_fmode_bpl, fetchmode_fmode_spr (setup_fmodes()' event 2 * CYCLE_UNIT after the write). Drive loads:
  * fmode through FMODE() (its chipset-mode side effects and the delayed fetch-width event run), the
  * fetch width through setup_fmodes_delayed() with the other half kept.
+ * Copper (plan 2c): block state copper = cop_state (ip, cop1lc, cop2lc & 0x1ffffe; ir[0], ir[1]; copcon
+ * bit 1; the sequencer packed into seq, layout in alice_cosim.h; startstrobe & 0x0787; vcmp/hcmp), plus
+ * this CCK's request (alloc_copper_cycle()/_dummy(): request, dummy, alloc > 0) and MOVE
+ * (custom_wput_copper(): reg, value), both cleared at do_cck() entry. beam.vwrap: the next CCK's line
+ * trigger wraps vpos. dmaslot.in_free: rga_pipe[IN].alloc <= 0 (compare-only). Inputs: chip_data =
+ * chipmem_wget_indirect(alice_cosim_bus_addr()) at do_cck() entry, before handle_rga_out() (the word the
+ * HDL copper's slot reads); cop_bbusy = blit_busy(false), cop_dma = is_copper_dma(true) without its side
+ * effect, cop_in_free = check_rga_free_slot_in(), sampled in generate_dma_requests() right before the
+ * copper call whether or not copper_enabled_thisline is set. While the copper block is not off, the HDL
+ * copper makes its own requests and MOVEs: write_rga() requests typed CYCLE_COPPER are not passed to
+ * ext_*, and custom_wput_1() does not queue a write made with copper_access. A CPU read of COPJMP1/2 is
+ * a strobe (custom_wget_1()): it is queued as a write of 0. Drive loads every copper field but req and mv
+ * into cop_state, cop1lc/cop2lc and copcon bit 1, then sets copper_enabled_thisline; WinUAE's copper runs
+ * its next slot from the loaded state and custom_wput_copper() performs the HDL's MOVEs.
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store); the next
  * end-of-do_cck() step starts from it. Between CCKs (power-up, the 68k RESET instruction:
  * cpureset() runs from the CPU, never inside do_cck() in cycle-exact mode) the model only resets.
@@ -6763,7 +6785,6 @@ static unsigned alice_harness_frame;
 static bool alice_harness_done;
 
 #ifdef ALICE_COSIM
-static bool alice_cosim_on;		/* initialised, some block not off */
 static alice_mode alice_cosim_modes[ALICE_BLOCK_COUNT];
 static uint64_t alice_cosim_cck_index;	/* CCK of the running do_cck() */
 static bool alice_cosim_in_cck;		/* between do_cck() entry and end */
@@ -6793,6 +6814,9 @@ static void alice_read_beam(alice_beam_state *b)
 	/* the vb term of get_strobe_reg() */
 	b->vb_strobe = ((beamcon0 & BEAMCON0_VARVBEN) ? (agnus_pvb || agnus_pvb_end_line) && !agnus_pvb_start_line
 		: (agnus_vb == 1 || agnus_vb_end_line)) ? 1 : 0;
+	/* the next CCK's line trigger wraps vpos: custom_trigger_start() increments vpos (hsync_handler,
+	   custom.cpp:11189 stock) and then wraps it (11231-11233) */
+	b->vwrap = (agnus_hpos == 1 && !syncs_stopped && (vpos + 1 == maxvpos + lof_store || vpos + 1 == maxvpos_long)) ? 1 : 0;
 }
 
 /* drive: load the fields in `fields` (ALICE_COSIM_BIT(beam, <field>)) from *h. The caller
@@ -6878,6 +6902,8 @@ static void alice_read_dmaslot(alice_dmaslot_state *s)
 	s->out_type = r->type & 0x7ff;
 	s->out_alloc = r->alloc > 0 ? 1 : 0;
 	s->dmacon = dmacon & 0x07ff;
+	/* compare-only: the IN slot the next CCK's requesters test (check_rga_free_slot_in()) */
+	s->in_free = rga_pipe[rga_slot_in_offset].alloc <= 0 ? 1 : 0;
 }
 
 static void alice_load_dmaslot(const alice_dmaslot_state *h, uint32_t fields)
@@ -6919,6 +6945,99 @@ static void alice_load_rga(const alice_rga_state *h, uint32_t fields)
 	}
 }
 
+/* copper: the fields of ALICE_COPPER_FIELDS (cop_state, custom.cpp:582-605 stock; seq layout in
+   alice_cosim.h). start/irload1/irload2 are 0..2 inside generate_copper() and 0/1 after it; a 2 sets
+   seq bit 15, which the HDL never has. */
+static void alice_read_copper(alice_copper_state *s)
+{
+	s->ip = cop_state.ip & 0x1ffffe;
+	s->cop1lc = cop1lc & 0x1ffffe;
+	s->cop2lc = cop2lc & 0x1ffffe;
+	s->ir0 = cop_state.ir[0];
+	s->ir1 = cop_state.ir[1];
+	s->cdang = (copcon >> 1) & 1;
+	s->seq = (uae_u16)((cop_state.start & 1) | ((cop_state.irload1 & 1) << 1) | ((cop_state.irload2 & 1) << 2) |
+		(cop_state.load1 ? 8 : 0) | (cop_state.load2 ? 16 : 0) | ((cop_state.inst & 3) << 5) |
+		(cop_state.skiplatch ? 0x80 : 0) | (cop_state.validmove ? 0x100 : 0) | (cop_state.cycle_alloc ? 0x200 : 0) |
+		((cop_state.strobe & 7) << 10) |
+		((cop_state.start > 1 || cop_state.irload1 > 1 || cop_state.irload2 > 1) ? 0x8000 : 0));
+	s->jmp = (uae_u16)(cop_state.startstrobe & 0x0787);
+	s->vhcmp = (uae_u16)(((cop_state.vcmp & 0xff) << 8) | (cop_state.hcmp & 0xff));
+	s->req = alice_cosim_cop_req;
+	s->mv = alice_cosim_cop_mv;
+}
+
+/* drive: the copper's state into cop_state, cop1lc/cop2lc and COPCON bit 1 (req and mv are events,
+   compare-only). WinUAE's copper then runs its next slot from the HDL's state and custom_wput_copper()
+   performs the HDL's MOVEs (D3). copper_enabled_thisline = 1 so the line optimisation cannot hide the
+   loaded state (generate_copper() re-decides it). */
+static void alice_load_copper(const alice_copper_state *h, uint32_t fields)
+{
+	if (fields & ALICE_COSIM_BIT(copper, ip)) {
+		cop_state.ip = h->ip;
+	}
+	if (fields & ALICE_COSIM_BIT(copper, cop1lc)) {
+		cop1lc = h->cop1lc;
+	}
+	if (fields & ALICE_COSIM_BIT(copper, cop2lc)) {
+		cop2lc = h->cop2lc;
+	}
+	if (fields & ALICE_COSIM_BIT(copper, ir0)) {
+		cop_state.ir[0] = h->ir0;
+	}
+	if (fields & ALICE_COSIM_BIT(copper, ir1)) {
+		cop_state.ir[1] = h->ir1;
+	}
+	if (fields & ALICE_COSIM_BIT(copper, cdang)) {
+		copcon = (copcon & ~2u) | ((h->cdang & 1) << 1);
+	}
+	if (fields & ALICE_COSIM_BIT(copper, seq)) {
+		const uae_u16 q = h->seq;
+		cop_state.start = q & 1;
+		cop_state.irload1 = (q >> 1) & 1;
+		cop_state.irload2 = (q >> 2) & 1;
+		cop_state.load1 = (q >> 3) & 1;
+		cop_state.load2 = (q >> 4) & 1;
+		cop_state.inst = (q >> 5) & 3;
+		cop_state.skiplatch = (q >> 7) & 1;
+		cop_state.validmove = (q >> 8) & 1;
+		cop_state.cycle_alloc = (q >> 9) & 1;
+		cop_state.strobe = (q >> 10) & 7;
+	}
+	if (fields & ALICE_COSIM_BIT(copper, jmp)) {
+		cop_state.startstrobe = (cop_state.startstrobe & ~0x0787u) | (h->jmp & 0x0787);
+	}
+	if (fields & ALICE_COSIM_BIT(copper, vhcmp)) {
+		cop_state.vcmp = (h->vhcmp >> 8) & 0xff;
+		cop_state.hcmp = h->vhcmp & 0xff;
+	}
+	if (fields & ~(ALICE_COSIM_BIT(copper, req) | ALICE_COSIM_BIT(copper, mv))) {
+		copper_enabled_thisline = 1;
+	}
+}
+
+/* generate_dma_requests(), right before the copper call (whether or not copper_enabled_thisline is
+   set): the copper's per-CCK inputs. cop_dma = is_copper_dma(true) without clearing the pending flag. */
+static void alice_cosim_copper_inputs(void)
+{
+	bool dma = dmaen(DMA_COPPER);
+	if (copper_dma_change_cycle_pending && get_cycles() <= copper_dma_change_cycle) {
+		dma = !dma;
+	}
+	alice_cosim_in.cop_dma = dma ? 1 : 0;
+	alice_cosim_in.cop_bbusy = blit_busy(false) ? 1 : 0;
+	alice_cosim_in.cop_in_free = check_rga_free_slot_in() ? 1 : 0;
+}
+
+/* custom_wget_1(): a CPU read of COPJMP1/2 is a strobe (custom.cpp:7215-7216 stock); the model gets it
+   as a write of 0 */
+static void alice_cosim_copjmp_read(uae_u16 addr)
+{
+	if (alice_cosim_on) {
+		alice_cosim_reg_write(addr, 0);
+	}
+}
+
 /* write_rga_alloc() made a DMAL slot (refresh, disk, audio) without allocation (68000 safecpu()
    only): not modelled by the dmaslot (DMA-003) */
 static void alice_cosim_alloc_without_request(void)
@@ -6932,6 +7051,10 @@ static void alice_cosim_alloc_without_request(void)
 static void alice_cosim_rga_write(int slot, int type, uae_u16 v)
 {
 	if (!alice_cosim_on || (type & (CYCLE_REFRESH | CYCLE_STROBE | CYCLE_DISK | CYCLE_AUDIO))) {
+		return;
+	}
+	/* the HDL copper makes its own requests (Ruling 2b-12) while the copper block is not off */
+	if ((type & CYCLE_COPPER) && alice_cosim_copper_hdl) {
 		return;
 	}
 	const int d = 2 - slot + (alice_cosim_shifted ? 1 : 0);
@@ -7094,6 +7217,7 @@ static void alice_cosim_init_env(void)
 		_exit(2);
 	}
 	alice_cosim_on = true;
+	alice_cosim_copper_hdl = alice_cosim_modes[ALICE_BLOCK_copper] != ALICE_OFF;
 	atexit(alice_cosim_summary);
 	fprintf(stderr, "alice-cosim: %s\n", modes);
 	if (!alice_cosim_ce()) {
@@ -7134,6 +7258,11 @@ static void alice_cosim_cck_entry(void)
 	alice_cosim_in_cck = true;
 	alice_cosim_shifted = false;
 	memset(&alice_cosim_in, 0, sizeof alice_cosim_in);
+	alice_cosim_cop_req = 0;
+	alice_cosim_cop_mv = 0;
+	/* D1: the word the copper slot executing in this CCK reads (process_copper(), custom.cpp:9094 stock),
+	   at the HDL's address, before handle_rga_out() */
+	alice_cosim_in.chip_data = chipmem_wget_indirect(alice_cosim_bus_addr());
 }
 
 /* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
@@ -7787,8 +7916,16 @@ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool i
 		v = HHPOSR();
 		break;
 
-	case 0x088: COPJMP(1, false); break;
-	case 0x08a: COPJMP(2, false); break;
+	case 0x088: COPJMP(1, false);
+#ifdef ALICE_COSIM
+		alice_cosim_copjmp_read(0x088);
+#endif
+		break;
+	case 0x08a: COPJMP(2, false);
+#ifdef ALICE_COSIM
+		alice_cosim_copjmp_read(0x08a);
+#endif
+		break;
 
 #ifdef AGA
 	case 0x180: case 0x182: case 0x184: case 0x186: case 0x188: case 0x18A:
@@ -8257,7 +8394,9 @@ static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 	custom_storage[addr >> 1].value = (uae_u16)value;
 	custom_storage[addr >> 1].pc = copper_access ? cop_state.ip | 1 : M68K_GETPC;
 #ifdef ALICE_COSIM
-	if (alice_cosim_on) {
+	/* the HDL copper's own MOVE drives the model's register bus (D3): WinUAE's copper writes are queued
+	   only while the copper block is off */
+	if (alice_cosim_on && !(copper_access && alice_cosim_copper_hdl)) {
 		alice_cosim_reg_write((uae_u16)addr, (uae_u16)value);
 	}
 #endif
@@ -9791,6 +9930,9 @@ static void process_copper(struct rgabuf *r)
 static struct rgabuf *alloc_copper_cycle(void)
 {
 	struct rgabuf *rga = write_rga_alloc(RGA_SLOT_IN, CYCLE_COPPER, 0x8c, &cop_state.ip, cop_state.cycle_alloc);
+#ifdef ALICE_COSIM
+	alice_cosim_cop_req = 1 | (rga->alloc > 0 ? 4 : 0);	/* copper block req: request, allocated */
+#endif
 	return rga;
 }
 // Address zero broken dma copper request
@@ -9804,6 +9946,9 @@ static void alloc_copper_cycle_dummy(void)
 		} else {
 			rga->alloc = 2;
 		}
+#ifdef ALICE_COSIM
+		alice_cosim_cop_req = 1 | 2 | (rga->alloc > 0 ? 4 : 0);	/* copper block req: dummy */
+#endif
 	}
 }
 
@@ -12944,6 +13089,11 @@ static void generate_dma_requests(void)
 		if (bplcon0 & 0x0080) {
 			generate_uhres();
 		}
+#ifdef ALICE_COSIM
+		if (alice_cosim_on) {
+			alice_cosim_copper_inputs();
+		}
+#endif
 		if (copper_enabled_thisline && !custom_fastmode) {
 			generate_copper();
 		}
