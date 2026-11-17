@@ -6746,6 +6746,10 @@ static void alice_read_beam(alice_beam_state *b)
 	b->csync = ((beamcon0 & BEAMCON0_VARCSYEN) ? agnus_pcsync : agnus_csync) ? 1 : 0;
 	b->hblank = agnus_phblank ? 1 : 0;
 	b->vblank = ((beamcon0 & BEAMCON0_VARVBEN) ? agnus_pvb != 0 : agnus_vb == 1) ? 1 : 0;
+	b->equ = agnus_p_ve ? 1 : 0;
+	/* the vb term of get_strobe_reg() */
+	b->vb_strobe = ((beamcon0 & BEAMCON0_VARVBEN) ? (agnus_pvb || agnus_pvb_end_line) && !agnus_pvb_start_line
+		: (agnus_vb == 1 || agnus_vb_end_line)) ? 1 : 0;
 }
 
 /* drive: load the fields in `fields` (ALICE_COSIM_BIT(beam, <field>)) from *h. The caller
@@ -6800,6 +6804,10 @@ static void alice_load_beam(const alice_beam_state *h, uint32_t fields)
 		}
 		update_agnus_vb();
 	}
+	if (fields & ALICE_COSIM_BIT(beam, equ)) {
+		agnus_p_ve = h->equ != 0;
+	}
+	/* vb_strobe is compare-only: nothing to load (the registers that drive it are the vblank ones) */
 }
 
 /* block table, generated from the registry */
