@@ -6818,7 +6818,7 @@ static bool alice_cosim_skip_step;	/* reset after inc_cck() in this do_cck() (an
 static alice_cck_inputs alice_cosim_in;	/* inputs of the running do_cck() */
 static bool alice_cosim_shifted;	/* shift_rga() of the running do_cck() done */
 static int alice_cosim_fault_block = -1;
-static uint32_t alice_cosim_fault_fields;
+static uint64_t alice_cosim_fault_fields;
 static long long alice_cosim_fault_cck = -1, alice_cosim_fault_count;
 static bool alice_cosim_fault_vposr;	/* ALICE_COSIM_FAULT=rga.vposr_read */
 static char alice_cosim_fault_name[96];	/* <block>.<field>[,<field>...] as given */
@@ -6848,7 +6848,7 @@ static void alice_read_beam(alice_beam_state *b)
 
 /* drive: load the fields in `fields` (ALICE_COSIM_BIT(beam, <field>)) from *h. The caller
    passes only fields that differ, so a pending agnus_vb == 2 behind an agreeing vblank survives. */
-static void alice_load_beam(const alice_beam_state *h, uint32_t fields)
+static void alice_load_beam(const alice_beam_state *h, uint64_t fields)
 {
 	if (fields & ALICE_COSIM_BIT(beam, hpos)) {
 		agnus_hpos = h->hpos;
@@ -6913,7 +6913,7 @@ static void alice_read_refresh(alice_refresh_state *s)
 	s->strobe1 = get_strobe_reg(1);
 }
 
-static void alice_load_refresh(const alice_refresh_state *h, uint32_t fields)
+static void alice_load_refresh(const alice_refresh_state *h, uint64_t fields)
 {
 	if (fields & ALICE_COSIM_BIT(refresh, refptr)) {
 		refptr = h->refptr & 0x1fffff;
@@ -6933,7 +6933,7 @@ static void alice_read_dmaslot(alice_dmaslot_state *s)
 	s->in_free = rga_pipe[rga_slot_in_offset].alloc <= 0 ? 1 : 0;
 }
 
-static void alice_load_dmaslot(const alice_dmaslot_state *h, uint32_t fields)
+static void alice_load_dmaslot(const alice_dmaslot_state *h, uint64_t fields)
 {
 	struct rgabuf *r = &rga_pipe[rga_slot_out_offset];
 	if (fields & ALICE_COSIM_BIT(dmaslot, out_alloc)) {
@@ -6972,7 +6972,7 @@ static void alice_read_rga(alice_rga_state *s)
 	s->fmode_spr = fetchmode_fmode_spr;
 }
 
-static void alice_load_rga(const alice_rga_state *h, uint32_t fields)
+static void alice_load_rga(const alice_rga_state *h, uint64_t fields)
 {
 	if (fields & ALICE_COSIM_BIT(rga, fmode)) {
 		FMODE(h->fmode);
@@ -7010,7 +7010,7 @@ static void alice_read_copper(alice_copper_state *s)
    compare-only). WinUAE's copper then runs its next slot from the HDL's state and custom_wput_copper()
    performs the HDL's MOVEs (D3). copper_enabled_thisline = 1 so the line optimisation cannot hide the
    loaded state (generate_copper() re-decides it). */
-static void alice_load_copper(const alice_copper_state *h, uint32_t fields)
+static void alice_load_copper(const alice_copper_state *h, uint64_t fields)
 {
 	if (fields & ALICE_COSIM_BIT(copper, ip)) {
 		cop_state.ip = h->ip;
@@ -7090,22 +7090,22 @@ static void alice_cosim_load_ptr(uaecptr *p, uint32_t v)
 	*p = (*p & ~0x1ffffeu) | (v & 0x1ffffe);
 }
 
-static void alice_load_addrgen(const alice_addrgen_state *h, uint32_t fields)
+static void alice_load_addrgen(const alice_addrgen_state *h, uint64_t fields)
 {
 	const uint32_t *bpl = &h->bplpt0, *sp = &h->sprpt0, *lc = &h->audlc0, *pt = &h->audpt0;
 	for (int i = 0; i < 8; i++) {
-		if (fields & (1u << (alice_addrgen_field::bplpt0 + i))) {
+		if (fields & (1ull << (alice_addrgen_field::bplpt0 + i))) {
 			alice_cosim_load_ptr(&bplpt[i], bpl[i]);
 		}
-		if (fields & (1u << (alice_addrgen_field::sprpt0 + i))) {
+		if (fields & (1ull << (alice_addrgen_field::sprpt0 + i))) {
 			alice_cosim_load_ptr(&spr[i].pt, sp[i]);
 		}
 	}
 	for (int i = 0; i < 4; i++) {
-		if (fields & (1u << (alice_addrgen_field::audlc0 + i))) {
+		if (fields & (1ull << (alice_addrgen_field::audlc0 + i))) {
 			alice_cosim_load_ptr(audio_cosim_lc(i), lc[i]);
 		}
-		if (fields & (1u << (alice_addrgen_field::audpt0 + i))) {
+		if (fields & (1ull << (alice_addrgen_field::audpt0 + i))) {
 			alice_cosim_load_ptr(audio_cosim_pt(i), pt[i]);
 		}
 	}
@@ -7188,11 +7188,11 @@ struct alice_cosim_block {
 	const char *const *fields;
 	int nfields;
 	void (*read)(alice_cck_state *s);
-	uint32_t (*diff)(const alice_cck_state *a, const alice_cck_state *b);	/* fields that differ */
-	void (*flip)(alice_cck_state *s, uint32_t fields);			/* XOR alice_cosim_fault_xor into these fields */
+	uint64_t (*diff)(const alice_cck_state *a, const alice_cck_state *b);	/* fields that differ */
+	void (*flip)(alice_cck_state *s, uint64_t fields);			/* XOR alice_cosim_fault_xor into these fields */
 	const unsigned char *widths;						/* each field's type width in bits */
-	void (*load)(const alice_cck_state *s, uint32_t fields);
-	uint32_t (*resync)(const alice_resync *r);
+	void (*load)(const alice_cck_state *s, uint64_t fields);
+	uint64_t (*resync)(const alice_resync *r);
 };
 #define ALICE_HOOK_NAME_(t, f) #f,
 #define ALICE_HOOK_DIFF_(t, f) if (x->f != y->f) { m |= bit; } bit <<= 1;
@@ -7202,12 +7202,12 @@ struct alice_cosim_block {
 	static const char *const alice_hook_fields_##b[] = { FIELDS(ALICE_HOOK_NAME_) }; \
 	static const unsigned char alice_hook_widths_##b[] = { FIELDS(ALICE_HOOK_WIDTH_) }; \
 	static void alice_hook_read_##b(alice_cck_state *s) { alice_read_##b(&s->b); } \
-	static uint32_t alice_hook_diff_##b(const alice_cck_state *a, const alice_cck_state *c) \
-	{ const alice_##b##_state *x = &a->b, *y = &c->b; uint32_t m = 0, bit = 1; FIELDS(ALICE_HOOK_DIFF_) (void)bit; return m; } \
-	static void alice_hook_flip_##b(alice_cck_state *a, uint32_t fields) \
-	{ alice_##b##_state *s = &a->b; uint32_t bit = 1; FIELDS(ALICE_HOOK_FLIP_) (void)bit; } \
-	static void alice_hook_load_##b(const alice_cck_state *s, uint32_t fields) { alice_load_##b(&s->b, fields); } \
-	static uint32_t alice_hook_resync_##b(const alice_resync *r) { return r->b; }
+	static uint64_t alice_hook_diff_##b(const alice_cck_state *a, const alice_cck_state *c) \
+	{ const alice_##b##_state *x = &a->b, *y = &c->b; uint64_t m = 0, bit = 1; FIELDS(ALICE_HOOK_DIFF_) (void)bit; return m; } \
+	static void alice_hook_flip_##b(alice_cck_state *a, uint64_t fields) \
+	{ alice_##b##_state *s = &a->b; uint64_t bit = 1; FIELDS(ALICE_HOOK_FLIP_) (void)bit; } \
+	static void alice_hook_load_##b(const alice_cck_state *s, uint64_t fields) { alice_load_##b(&s->b, fields); } \
+	static uint64_t alice_hook_resync_##b(const alice_resync *r) { return r->b; }
 ALICE_COSIM_BLOCKS(ALICE_HOOK_BLOCK_)
 #define ALICE_HOOK_ENTRY_(b, FIELDS) { #b, alice_hook_fields_##b, \
 	(int)(sizeof(alice_hook_fields_##b) / sizeof(alice_hook_fields_##b[0])), alice_hook_read_##b, \
@@ -7289,7 +7289,7 @@ static bool alice_cosim_parse_fault(const char *f)
 		if (strcmp(blk, alice_cosim_blocks[b].name)) {
 			continue;
 		}
-		uint32_t fields = 0;
+		uint64_t fields = 0;
 		for (char *save = NULL, *fld = strtok_r(flds, ",", &save); fld; fld = strtok_r(NULL, ",", &save)) {
 			int i = 0;
 			while (i < alice_cosim_blocks[b].nfields && strcmp(fld, alice_cosim_blocks[b].fields[i])) {
@@ -7302,7 +7302,7 @@ static bool alice_cosim_parse_fault(const char *f)
 			if (alice_cosim_blocks[b].widths[i] < 32 && (alice_cosim_fault_xor >> alice_cosim_blocks[b].widths[i])) {
 				return false;
 			}
-			fields |= 1u << i;
+			fields |= 1ull << i;
 		}
 		if (!fields) {
 			return false;
@@ -7460,7 +7460,7 @@ static void alice_cosim_cck_end(void)
 		if (fault && b == alice_cosim_fault_block) {
 			blk->flip(&hdl, alice_cosim_fault_fields);
 		}
-		uint32_t load = blk->diff(&hdl, &w) & ~blk->resync(&resync);
+		uint64_t load = blk->diff(&hdl, &w) & ~blk->resync(&resync);
 		if (load) {
 			blk->load(&hdl, load);
 		}
