@@ -731,6 +731,7 @@ static bool alice_cosim_copper_hdl;	/* copper block not off: its requests and MO
 static bool alice_cosim_reset_in_cck;	/* the model was reset part-way through the running do_cck() */
 static uae_u8 alice_cosim_cop_req;	/* copper block req of this CCK (alloc_copper_cycle/_dummy) */
 static uae_u32 alice_cosim_cop_mv;	/* copper block mv of this CCK (custom_wput_copper) */
+static bool alice_cosim_cck_clock(void);	/* cck_clock of the running do_cck() (defined after get_cck_clock()) */
 #endif
 
 struct rgabuf *write_rga(int slot, int type, uae_u16 v, uae_u32 *p)
@@ -6786,7 +6787,20 @@ void custom_cpuchange(void)
  * rga_pipe[OUT].pv while that slot has a pointer type (after the dmaslot's out_type load). WinUAE's own
  * address generation (bitplane_rga_ptmod(), handle_rga_out()) still runs. addrgen not off with the dmaslot
  * off is refused (exit 2; alice_cosim_init() returns -2).
- * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store); the next
+ * Bitplane DMA control and UHRES (plan 2d-2): block state bpl = BPLCON0's bitplane bits, the DIW and DDF registers
+ * (DDF write phases against the next CCK's get_cycles()), the decide_bpl state and this CCK's bitplane request (req,
+ * noted in alice_cosim_rga_write(), cleared at do_cck() entry; layout in alice_cosim.h); beam.uhres_win =
+ * uhres_bpl | uhres_spr << 1; dmaslot.uhres = min(uhres_state, 7); addrgen bplhpt/sprhpt = hhbpl/hhspr & 0x1FFFFE,
+ * bplhmod & 0xFFFE; out_pv also for CYCLE_UHRESBPL/CYCLE_UHRESSPR slots. ext_* by owner (D4): CYCLE_BITPLANE
+ * requests are not passed while bpl is not off, CYCLE_UHRESBPL/SPR while the dmaslot is not off (the HDL makes
+ * them). Inputs: bsvb = agnus_bsvb, beamcon0 = new_beamcon0, hhpos at do_cck() entry and cck_clock (get_cck_clock()
+ * of this CCK), the beam's neighbour values while the beam is off. Drive loads: bplcon0's bitplane bits with
+ * setup_fmodes() and check_harddis(), the DIW registers with calcvdiw() (need_vdiw_check kept), the DDF registers
+ * and their phases (*_cycle rebuilt), bprun, bprun_cycle, the seq flags; uhres_bpl/uhres_spr; uhres_state (only
+ * when min(uhres_state, 7) differs); hhbpl/hhspr and bplhmod (WinUAE's bit 0 kept); a slot that gains a UHRES type
+ * without a pointer gets &hhbpl / &hhspr. bpl not off with the dmaslot off is refused (exit 2, init -2).
+ * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store, and the four UHRES window
+ * comparators loaded with $7FF, as custom_reset's $7FFF); the next
  * end-of-do_cck() step starts from it. Between CCKs (power-up, the 68k RESET instruction:
  * cpureset() runs from the CPU, never inside do_cck() in cycle-exact mode) the model only resets.
  * The keyboard reset runs from hsync_handler() inside do_cck() (custom_trigger_start(), after its
@@ -6844,6 +6858,8 @@ static void alice_read_beam(alice_beam_state *b)
 	/* the next CCK's line trigger wraps vpos: custom_trigger_start() increments vpos (hsync_handler,
 	   custom.cpp:11189 stock) and then wraps it (11231-11233) */
 	b->vwrap = (agnus_hpos == 1 && !syncs_stopped && (vpos + 1 == maxvpos + lof_store || vpos + 1 == maxvpos_long)) ? 1 : 0;
+	/* plan 2d-2 D6: the UHRES window flags (check_vsyncs) */
+	b->uhres_win = (uhres_bpl ? 1 : 0) | (uhres_spr ? 2 : 0);
 }
 
 /* drive: load the fields in `fields` (ALICE_COSIM_BIT(beam, <field>)) from *h. The caller
@@ -6903,6 +6919,10 @@ static void alice_load_beam(const alice_beam_state *h, uint64_t fields)
 		update_fast_vb();	/* vb_fast = equ || vb, as the other P_VE writers keep it */
 	}
 	/* vb_strobe is compare-only: nothing to load (the registers that drive it are the vblank ones) */
+	if (fields & ALICE_COSIM_BIT(beam, uhres_win)) {
+		uhres_bpl = (h->uhres_win & 1) != 0;
+		uhres_spr = (h->uhres_win & 2) != 0;
+	}
 }
 
 /* refresh: the fields of ALICE_REFRESH_FIELDS */
@@ -6931,6 +6951,8 @@ static void alice_read_dmaslot(alice_dmaslot_state *s)
 	s->dmacon = dmacon & 0x07ff;
 	/* compare-only: the IN slot the next CCK's requesters test (check_rga_free_slot_in()) */
 	s->in_free = rga_pipe[rga_slot_in_offset].alloc <= 0 ? 1 : 0;
+	/* plan 2d-2 D6: the UHRES state; the HDL's saturates at 7, every state above 6 behaves alike */
+	s->uhres = uhres_state > 7 ? 7 : (uae_u8)uhres_state;
 }
 
 static void alice_load_dmaslot(const alice_dmaslot_state *h, uint64_t fields)
@@ -6953,6 +6975,10 @@ static void alice_load_dmaslot(const alice_dmaslot_state *h, uint64_t fields)
 			r->p = audio_cosim_pt(r->auddat & 3);
 		} else if ((r->type & CYCLE_DISK) && !r->p) {
 			r->p = disk_cosim_pt();
+		} else if ((r->type & CYCLE_UHRESBPL) && !r->p) {
+			r->p = &hhbpl;
+		} else if ((r->type & CYCLE_UHRESSPR) && !r->p) {
+			r->p = &hhspr;
 		}
 	}
 	if (fields & ALICE_COSIM_BIT(dmaslot, dmacon)) {
@@ -6961,6 +6987,10 @@ static void alice_load_dmaslot(const alice_dmaslot_state *h, uint64_t fields)
 		   ALICE_COSIM_FAULT (unledgered divergences fall back, nothing masks dmacon). Load through
 		   DMACON() (or replay its side effects) before any ledger entry ever masks dmacon. */
 		dmacon = (h->dmacon & 0x07ff) | (dmacon & 0x6000);
+	}
+	/* written only when min(uhres_state, 7) differs (the caller passes differing fields only) */
+	if (fields & ALICE_COSIM_BIT(dmaslot, uhres)) {
+		uhres_state = h->uhres;
 	}
 }
 
@@ -7058,7 +7088,7 @@ static void alice_load_copper(const alice_copper_state *h, uint64_t fields)
 /* addrgen (plan 2d-1 D5): the DMA pointers & 0x1FFFFE (CHIP_ADDR_BITS = 21; WinUAE's 32-bit pointers wrap at
    2^32, the HDL's at 2^21, the masked values agree, D9), the bitplane modulos, and the OUT slot's pv when its
    type has a pointer (bitplane, sprite, audio, disk), else 0 */
-#define ALICE_COSIM_PT_TYPES (CYCLE_BITPLANE | CYCLE_SPRITE | CYCLE_AUDIO | CYCLE_DISK)
+#define ALICE_COSIM_PT_TYPES (CYCLE_BITPLANE | CYCLE_SPRITE | CYCLE_AUDIO | CYCLE_DISK | CYCLE_UHRESBPL | CYCLE_UHRESSPR)
 /* the pointer fields are read and loaded as arrays: consecutive uint32_t members of the registry struct */
 static_assert(offsetof(alice_addrgen_state, bplpt7) - offsetof(alice_addrgen_state, bplpt0) == 7 * sizeof(uint32_t), "bplpt");
 static_assert(offsetof(alice_addrgen_state, sprpt7) - offsetof(alice_addrgen_state, sprpt0) == 7 * sizeof(uint32_t), "sprpt");
@@ -7080,6 +7110,10 @@ static void alice_read_addrgen(alice_addrgen_state *s)
 	s->dskpt = *disk_cosim_pt() & 0x1ffffe;
 	const struct rgabuf *r = &rga_pipe[rga_slot_out_offset];
 	s->out_pv = (r->type & ALICE_COSIM_PT_TYPES) ? (r->pv & 0x1ffffe) : 0;
+	/* plan 2d-2 D6: the UHRES pointers and modulo; BPLHMOD's bit 0 is WinUAE's only (D11, ADR-009) */
+	s->bplhpt = hhbpl & 0x1ffffe;
+	s->sprhpt = hhspr & 0x1ffffe;
+	s->bplhmod = (uae_u16)bplhmod & 0xfffe;
 }
 
 /* drive: the HDL's pointers into WinUAE's registers (WinUAE's bits outside 0x1FFFFE kept), the modulos, and the
@@ -7122,6 +7156,98 @@ static void alice_load_addrgen(const alice_addrgen_state *h, uint64_t fields)
 	if ((fields & ALICE_COSIM_BIT(addrgen, out_pv)) && (r->type & ALICE_COSIM_PT_TYPES)) {
 		r->pv = (r->pv & ~0x1ffffeu) | (h->out_pv & 0x1ffffe);
 	}
+	if (fields & ALICE_COSIM_BIT(addrgen, bplhpt)) {
+		alice_cosim_load_ptr(&hhbpl, h->bplhpt);
+	}
+	if (fields & ALICE_COSIM_BIT(addrgen, sprhpt)) {
+		alice_cosim_load_ptr(&hhspr, h->sprhpt);
+	}
+	if (fields & ALICE_COSIM_BIT(addrgen, bplhmod)) {
+		bplhmod = (uae_s16)(((uae_u16)bplhmod & 1) | (h->bplhmod & 0xfffe));
+	}
+}
+
+/* bpl (plan 2d-2 D6): the bitplane DMA control at the end of do_cck(); layout in alice_cosim.h. The DDF write
+   phases (D7) are taken against get_cycles() here, the start of the next CCK, whose decide_bpl() matches the old
+   DDFSTRT while cyc < ddfstrt_cycle and the new one while cyc > ddfstrt_cycle (DDFSTOP: old while <=). req is this
+   CCK's bitplane request: alice_cosim_rga_write() notes it, its bpldat is in the IN slot after shift_rga(). */
+static bool alice_cosim_bpl_req;
+static unsigned alice_cosim_ddf_phase(evt_t cycle)
+{
+	const evt_t cyc = get_cycles();
+	return cyc < cycle ? 0 : cyc == cycle ? 1 : 2;
+}
+
+static void alice_read_bpl(alice_bpl_state *s)
+{
+	s->bplcon0 = bplcon0 & 0xf0d0;
+	s->diwstrt = (uae_u16)diwstrt;
+	s->diwstop = (uae_u16)diwstop;
+	s->diwhigh = (uae_u16)((diwhigh & 0x7fff) | (diwhigh_written ? 0x8000 : 0));
+	s->ddfstrt = (uae_u8)ddfstrt;
+	s->ddfstop = (uae_u8)ddfstop;
+	s->ddfseq = (uint32_t)(ddfstrt_val_old & 0xff) | ((uint32_t)(ddfstop_old & 0xff) << 8) |
+		(alice_cosim_ddf_phase(ddfstrt_cycle) << 16) | (alice_cosim_ddf_phase(ddfstop_cycle) << 18);
+	s->bprun = (uae_u8)(bprun & 3);
+	s->bprun_cycle = (uae_u16)bprun_cycle;
+	s->seq = (uae_u8)((ddf_stopping & 3) | (ddf_enable_on ? 4 : 0) | (ddf_limit_in ? 8 : 0) | (hwi_old ? 16 : 0) |
+		(vdiwstate == diw_states::DIW_waiting_stop ? 32 : 0));
+	s->req = alice_cosim_bpl_req ? (uae_u8)(0x10 | (rga_pipe[rga_slot_in_offset].bpldat & 0xf)) : 0;
+}
+
+/* drive: bplcon0's bitplane bits with the bitplane side effects of BPLCON0_delayed() (setup_fmodes(),
+   check_harddis()), the DIW registers with calcvdiw() (need_vdiw_check kept: a load is not a write), the DDF
+   registers and their phases (*_cycle rebuilt against the next CCK's get_cycles()), the decide_bpl state. req is
+   compare-only. */
+static void alice_load_bpl(const alice_bpl_state *h, uint64_t fields)
+{
+	if (fields & ALICE_COSIM_BIT(bpl, bplcon0)) {
+		bplcon0 = (bplcon0 & ~0xf0d0) | (h->bplcon0 & 0xf0d0);
+		check_harddis();
+		setup_fmodes(bplcon0);
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, diwstrt)) {
+		diwstrt = h->diwstrt;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, diwstop)) {
+		diwstop = h->diwstop;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, diwhigh)) {
+		diwhigh = h->diwhigh & 0x7fff;
+		diwhigh_written = (h->diwhigh & 0x8000) != 0;
+	}
+	if (fields & (ALICE_COSIM_BIT(bpl, diwstrt) | ALICE_COSIM_BIT(bpl, diwstop) | ALICE_COSIM_BIT(bpl, diwhigh))) {
+		const bool need = need_vdiw_check;
+		calcvdiw();
+		need_vdiw_check = need;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, ddfstrt)) {
+		ddfstrt = h->ddfstrt & ddf_mask;
+		ddfstrt_val = ddfstrt | 1;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, ddfstop)) {
+		ddfstop = h->ddfstop & ddf_mask;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, ddfseq)) {
+		const evt_t cyc = get_cycles();
+		ddfstrt_val_old = h->ddfseq & 0xff;
+		ddfstop_old = (h->ddfseq >> 8) & 0xff;
+		ddfstrt_cycle = cyc + (1 - (int)((h->ddfseq >> 16) & 3)) * (evt_t)CYCLE_UNIT;
+		ddfstop_cycle = cyc + (1 - (int)((h->ddfseq >> 18) & 3)) * (evt_t)CYCLE_UNIT;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, bprun)) {
+		bprun = h->bprun & 3;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, bprun_cycle)) {
+		bprun_cycle = h->bprun_cycle;
+	}
+	if (fields & ALICE_COSIM_BIT(bpl, seq)) {
+		ddf_stopping = h->seq & 3;
+		ddf_enable_on = (h->seq >> 2) & 1;
+		ddf_limit_in = (h->seq & 8) != 0;
+		hwi_old = (h->seq & 16) != 0;
+		vdiwstate = (h->seq & 32) ? diw_states::DIW_waiting_stop : diw_states::DIW_waiting_start;
+	}
 }
 
 /* generate_dma_requests(), right before the copper call (whether or not copper_enabled_thisline is
@@ -7163,6 +7289,17 @@ static void alice_cosim_rga_write(int slot, int type, uae_u16 v)
 	}
 	/* the HDL copper makes its own requests (Ruling 2b-12) while the copper block is not off */
 	if ((type & CYCLE_COPPER) && alice_cosim_copper_hdl) {
+		return;
+	}
+	/* plan 2d-2 D4 (P14), by owner: the HDL bpl makes the bitplane requests while it is not off (bpl.req notes
+	   this CCK's), the HDL dmaslot the UHRES requests while it is not off */
+	if (type & CYCLE_BITPLANE) {
+		alice_cosim_bpl_req = true;
+		if (alice_cosim_modes[ALICE_BLOCK_bpl] != ALICE_OFF) {
+			return;
+		}
+	}
+	if ((type & (CYCLE_UHRESBPL | CYCLE_UHRESSPR)) && alice_cosim_modes[ALICE_BLOCK_dmaslot] != ALICE_OFF) {
 		return;
 	}
 	const int d = 2 - slot + (alice_cosim_shifted ? 1 : 0);
@@ -7349,6 +7486,14 @@ static void alice_cosim_init_env(void)
 		fflush(NULL);
 		_exit(2);
 	}
+	/* plan 2d-2 D4: the bpl's bitplane request merges into the dmaslot's pipe within the step (alice_cosim_init()
+	   already returns -2 for this) */
+	if (alice_cosim_modes[ALICE_BLOCK_bpl] != ALICE_OFF && alice_cosim_modes[ALICE_BLOCK_dmaslot] == ALICE_OFF) {
+		fprintf(stderr, "alice-cosim: bpl needs the dmaslot not off (ALICE_COSIM=%s)\n", modes);
+		alice_cosim_finish();
+		fflush(NULL);
+		_exit(2);
+	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
 		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>[,<field>...][^<hex>]@<cck>[+<count>], "
@@ -7406,6 +7551,12 @@ static void alice_cosim_cck_entry(void)
 	alice_cosim_in.chip_data = chipmem_wget_indirect(alice_cosim_bus_addr());
 	/* plan 2d-1 D4: the DIWSTRT bit bitplane_rga_ptmod() reads (custom.cpp:9411 stock), as do_cck() starts */
 	alice_cosim_in.diw_v0 = (diwstrt >> 8) & 1;
+	/* plan 2d-2 D5: the beam's neighbour values the model takes while its beam is off (cck_clock: at the end,
+	   get_cck_clock() runs right after this) */
+	alice_cosim_in.bsvb = agnus_bsvb ? 1 : 0;
+	alice_cosim_in.beamcon0 = new_beamcon0;
+	alice_cosim_in.hhpos = (uae_u8)hhpos;
+	alice_cosim_bpl_req = false;
 }
 
 /* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
@@ -7422,6 +7573,7 @@ static void alice_cosim_cck_end(void)
 	alice_cosim_in.dmal = (paula_dmal_shifter & 1) ? 1 : 0;	/* handle_dmal()'s & 2, shifted since */
 	alice_cosim_in.bbusy = blit_busy(true) ? 1 : 0;		/* DMACONR(), custom.cpp:2317-2321 stock */
 	alice_cosim_in.bzero = blt_info.blitzero ? 1 : 0;
+	alice_cosim_in.cck_clock = alice_cosim_cck_clock() ? 1 : 0;	/* get_cck_clock() at do_cck() entry */
 	/* requests the caller left without allocation (alloc <= 0 after write_rga()); after shift_rga()
 	   the d = 1, 2, 3 slots are OUT, IN and the first (BPL) position */
 	const uae_u32 dpos[3] = { rga_slot_out_offset, rga_slot_in_offset, rga_slot_first_offset };
@@ -12315,6 +12467,12 @@ static void get_cck_clock(void)
 	}
 	cck_clock = (h & 1) != (agnus_hpos & 1);
 }
+#ifdef ALICE_COSIM
+static bool alice_cosim_cck_clock(void)
+{
+	return cck_clock;
+}
+#endif
 
 static void inc_cck(void)
 {
