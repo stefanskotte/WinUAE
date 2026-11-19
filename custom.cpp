@@ -7198,10 +7198,14 @@ static void alice_read_bpl(alice_bpl_state *s)
 /* drive: bplcon0's bitplane bits with the bitplane side effects of BPLCON0_delayed() (setup_fmodes(),
    check_harddis()), the DIW registers with calcvdiw() (need_vdiw_check kept: a load is not a write), the DDF
    registers and their phases (*_cycle rebuilt against the next CCK's get_cycles()), the decide_bpl state. req is
-   compare-only. */
+   compare-only. The *_saved copies follow the loaded values, so set_chipset_mode() (every FMODE write, 1160-1172)
+   does not undo a load; bplcon0_saved only while it holds no pending BPLCON0 write. */
 static void alice_load_bpl(const alice_bpl_state *h, uint64_t fields)
 {
 	if (fields & ALICE_COSIM_BIT(bpl, bplcon0)) {
+		if ((bplcon0_saved & 0xf0d0) == (bplcon0 & 0xf0d0)) {
+			bplcon0_saved = (bplcon0_saved & ~0xf0d0) | (h->bplcon0 & 0xf0d0);
+		}
 		bplcon0 = (bplcon0 & ~0xf0d0) | (h->bplcon0 & 0xf0d0);
 		check_harddis();
 		setup_fmodes(bplcon0);
@@ -7215,6 +7219,7 @@ static void alice_load_bpl(const alice_bpl_state *h, uint64_t fields)
 	if (fields & ALICE_COSIM_BIT(bpl, diwhigh)) {
 		diwhigh = h->diwhigh & 0x7fff;
 		diwhigh_written = (h->diwhigh & 0x8000) != 0;
+		diwhigh_saved = h->diwhigh;
 	}
 	if (fields & (ALICE_COSIM_BIT(bpl, diwstrt) | ALICE_COSIM_BIT(bpl, diwstop) | ALICE_COSIM_BIT(bpl, diwhigh))) {
 		const bool need = need_vdiw_check;
@@ -7224,9 +7229,11 @@ static void alice_load_bpl(const alice_bpl_state *h, uint64_t fields)
 	if (fields & ALICE_COSIM_BIT(bpl, ddfstrt)) {
 		ddfstrt = h->ddfstrt & ddf_mask;
 		ddfstrt_val = ddfstrt | 1;
+		ddfstrt_saved = (ddfstrt_saved & ~ddf_mask) | ddfstrt;
 	}
 	if (fields & ALICE_COSIM_BIT(bpl, ddfstop)) {
 		ddfstop = h->ddfstop & ddf_mask;
+		ddfstop_saved = (ddfstop_saved & ~ddf_mask) | ddfstop;
 	}
 	if (fields & ALICE_COSIM_BIT(bpl, ddfseq)) {
 		const evt_t cyc = get_cycles();
