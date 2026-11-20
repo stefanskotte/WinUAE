@@ -737,7 +737,7 @@ static bool alice_cosim_spr_pending;	/* handle_dmal() of this do_cck() reached i
 static bool alice_cosim_spr_shifter_empty;	/* plan 2e-1 D-C2: handle_dmal() of this do_cck() saw !agnus_dmal_shifter */
 static bool alice_cosim_spr_made;	/* a CYCLE_SPRITE write_rga() since the flag was cleared */
 static bool alice_cosim_blitter_hdl;	/* plan 2e-1 D3: blitter not off, its requests come from the HDL */
-static bool alice_cosim_blitter_drive;	/* plan 2e-1 Task 6: blitter in drive (is_blitter_dma: the live DMACON) */
+static bool alice_cosim_blitter_live_dmacon;	/* plan 2e-1 Task 6: is_blitter_dma() reads the live DMACON (see there) */
 static struct rgabuf *alice_cosim_blt_rga;	/* plan 2e-1 D11: generate_blitter()'s write_rga() slot of this CCK */
 static uae_u16 alice_cosim_blt_reg;	/* its reg */
 static uae_u16 alice_cosim_blt_req;	/* blitter block req of this CCK (alice_cosim_blitter_req()) */
@@ -2923,11 +2923,14 @@ static bool is_blitter_dma(void)
 {
 	bool dma = dmaen(DMA_BLITTER);
 #ifdef ALICE_COSIM
-	/* plan 2e-1 Task 6 (ledger BLT-012, R2e-4): with the blitter in drive its requests are the HDL's, and the HDL reads
-	   the live DMACON whoever wrote it. The copper-only one-cycle delay below would make WinUAE's generate_blitter()
-	   request in a CCK where the HDL does not (or miss one it makes); a drive load of the HDL's slot type cannot build
-	   the missing slot (no pointer, no pipeline bits). Shadow and off keep the delay. */
-	if (alice_cosim_blitter_drive) {
+	/* plan 2e-1 Task 6 (ledger BLT-012, R2e-4): the HDL's blitter reads the live DMACON whoever wrote it. The
+	   copper-only one-cycle delay below makes WinUAE's generate_blitter() request in a CCK where the HDL does not (or
+	   miss one it makes). When the HDL's OUT slot is loaded into WinUAE (dmaslot in drive) or the HDL's blitter state is
+	   (blitter in drive), that slot would carry the HDL's CYCLE_BLITTER type without WinUAE's rgabuf (no pointer, no
+	   pipeline bits: process_blitter dereferences a NULL p); building that slot in the hook would duplicate
+	   generate_blitter(). So with the blitter not off and the blitter or the dmaslot in drive, WinUAE's blitter takes the
+	   HDL's live enable. Off, shadow-only mixes and the stock build keep the delay. */
+	if (alice_cosim_blitter_live_dmacon) {
 		return dma;
 	}
 #endif
@@ -7744,7 +7747,8 @@ static void alice_cosim_init_env(void)
 	alice_cosim_copper_hdl = alice_cosim_modes[ALICE_BLOCK_copper] != ALICE_OFF;
 	alice_cosim_spr_defer = alice_cosim_modes[ALICE_BLOCK_spr] != ALICE_OFF;
 	alice_cosim_blitter_hdl = alice_cosim_modes[ALICE_BLOCK_blitter] != ALICE_OFF;
-	alice_cosim_blitter_drive = alice_cosim_modes[ALICE_BLOCK_blitter] == ALICE_DRIVE;
+	alice_cosim_blitter_live_dmacon = alice_cosim_modes[ALICE_BLOCK_blitter] != ALICE_OFF &&
+		(alice_cosim_modes[ALICE_BLOCK_blitter] == ALICE_DRIVE || alice_cosim_modes[ALICE_BLOCK_dmaslot] == ALICE_DRIVE);
 	atexit(alice_cosim_summary);
 	fprintf(stderr, "alice-cosim: %s\n", modes);
 	if (!alice_cosim_ce()) {
