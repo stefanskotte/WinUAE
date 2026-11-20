@@ -732,6 +732,9 @@ static bool alice_cosim_reset_in_cck;	/* the model was reset part-way through th
 static uae_u8 alice_cosim_cop_req;	/* copper block req of this CCK (alloc_copper_cycle/_dummy) */
 static uae_u32 alice_cosim_cop_mv;	/* copper block mv of this CCK (custom_wput_copper) */
 static bool alice_cosim_cck_clock(void);	/* cck_clock of the running do_cck() (defined after get_cck_clock()) */
+static bool alice_cosim_spr_defer;	/* plan 2d-3 D3: spr not off, handle_dmal_sprites() runs in alice_cosim_cck_end() */
+static bool alice_cosim_spr_pending;	/* handle_dmal() of this do_cck() reached its sprite part (deferred) */
+static bool alice_cosim_spr_made;	/* a CYCLE_SPRITE write_rga() since the flag was cleared */
 #endif
 
 struct rgabuf *write_rga(int slot, int type, uae_u16 v, uae_u32 *p)
@@ -6799,6 +6802,19 @@ void custom_cpuchange(void)
  * and their phases (*_cycle rebuilt), bprun, bprun_cycle, the seq flags; uhres_bpl/uhres_spr; uhres_state (only
  * when min(uhres_state, 7) differs); hhbpl/hhspr and bplhmod (WinUAE's bit 0 kept); a slot that gains a UHRES type
  * without a pointer gets &hhbpl / &hhspr. bpl not off with the dmaslot off is refused (exit 2, init -2).
+ * Sprite DMA control (plan 2d-3): block state spr = spr[n].pos & 0xFF80, .ctl & 0xFF66, .dmastate/.dmacycle and the
+ * DMAL sprite counters (layout in alice_cosim.h), read at the D3 compare point: the sprite part of handle_dmal(),
+ * factored into handle_dmal_sprites() and called at the same place in stock, is deferred while spr is not off to the
+ * end of alice_cosim_cck_end(), after the compare and the drive loads (alice_cosim_spr_decide(); nothing between
+ * generate_dmal() and there reads sprite state, and its request still lands after shift_rga(), d = 3). spr.req is the
+ * previous CCK's deferred decision: its CYCLE_SPRITE write_rga() noted in alice_cosim_rga_write(), the slot's sprdat
+ * and alloc read after generate_sprites() returned. By owner (D7): CYCLE_SPRITE requests are not passed to ext_* while
+ * spr is not off (the HDL makes them), so ext_ptdat3 and the ext_noalloc sprite case are the spr-off fallback. Inputs:
+ * vb_active = agnus_vb_active, vb_end_line = agnus_vb_active_end_line at do_cck() entry (the beam-off values). The
+ * chip_data input is read at alice_cosim_bus_addr(), which is the HDL's sprite pointer while the OUT slot is one of
+ * its SPRxPOS/SPRxCTL loads (D5). Drive loads pos/ctl (Denise's bits kept) with SPRxCTLPOS() and without
+ * sprstartstop(), dmastate/dmacycle, the two counters; the deferred decision then runs on them. spr not off with the
+ * dmaslot, the addrgen or the bpl off is refused (exit 2, init -2).
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store, and the four UHRES window
  * comparators loaded with $7FF, as custom_reset's $7FFF); the next
  * end-of-do_cck() step starts from it. Between CCKs (power-up, the 68k RESET instruction:
@@ -7257,6 +7273,76 @@ static void alice_load_bpl(const alice_bpl_state *h, uint64_t fields)
 	}
 }
 
+/* spr (plan 2d-3 D8): the sprite DMA control at the D3 compare point, the end of do_cck() before the (deferred) sprite
+   part of handle_dmal(); layout in alice_cosim.h. req is the request of the previous CCK's deferred decision, noted by
+   alice_cosim_spr_decide(), the decision the HDL replayed in the step just compared. */
+static uae_u8 alice_cosim_spr_req;
+static void handle_dmal_sprites(void);
+static_assert(offsetof(alice_spr_state, pos7) - offsetof(alice_spr_state, pos0) == 7 * sizeof(uint16_t), "pos");
+static_assert(offsetof(alice_spr_state, ctl7) - offsetof(alice_spr_state, ctl0) == 7 * sizeof(uint16_t), "ctl");
+static_assert(offsetof(alice_spr_state, st7) - offsetof(alice_spr_state, st0) == 7 * sizeof(uint8_t), "st");
+static void alice_read_spr(alice_spr_state *s)
+{
+	uint16_t *pos = &s->pos0, *ctl = &s->ctl0;
+	uint8_t *st = &s->st0;
+	for (int n = 0; n < 8; n++) {
+		pos[n] = spr[n].pos & 0xff80;
+		ctl[n] = spr[n].ctl & 0xff66;
+		st[n] = (uint8_t)((spr[n].dmastate ? 1 : 0) | ((spr[n].dmacycle & 3) << 1));
+	}
+	s->en = (uint8_t)(((agnus_dmal_sprite_enable + 1) & 0xf) | ((agnus_dmal_sprite_enable2 & 3) << 4));
+	s->req = alice_cosim_spr_req;
+}
+
+/* drive: pos/ctl into spr[n] (Denise's bits outside the masks kept), then SPRxCTLPOS() (vstart, vstop, dblscan) without
+   sprstartstop() (a load is not a write); st into dmastate/dmacycle; en into the two counters. req is compare-only. The
+   deferred decision of this CCK then runs on the loaded state. */
+static void alice_load_spr(const alice_spr_state *h, uint64_t fields)
+{
+	const uint16_t *pos = &h->pos0, *ctl = &h->ctl0;
+	const uint8_t *st = &h->st0;
+	for (int n = 0; n < 8; n++) {
+		bool ctlpos = false;
+		if (fields & (1ull << (alice_spr_field::pos0 + n))) {
+			spr[n].pos = (uae_u16)((spr[n].pos & ~0xff80) | (pos[n] & 0xff80));
+			ctlpos = true;
+		}
+		if (fields & (1ull << (alice_spr_field::ctl0 + n))) {
+			spr[n].ctl = (uae_u16)((spr[n].ctl & ~0xff66) | (ctl[n] & 0xff66));
+			ctlpos = true;
+		}
+		if (ctlpos) {
+			SPRxCTLPOS(n);
+		}
+		if (fields & (1ull << (alice_spr_field::st0 + n))) {
+			spr[n].dmastate = st[n] & 1;
+			spr[n].dmacycle = (st[n] >> 1) & 3;
+		}
+	}
+	if (fields & ALICE_COSIM_BIT(spr, en)) {
+		agnus_dmal_sprite_enable = (int)(h->en & 0xf) - 1;
+		agnus_dmal_sprite_enable2 = (h->en >> 4) & 3;
+	}
+}
+
+/* plan 2d-3 D3: the deferred sprite part of handle_dmal() of this CCK, after the compare and the drive loads; its
+   request (write_rga(RGA_SLOT_BPL), the slot rga_pipe[rga_slot_first_offset] after shift_rga()) is spr.req of the
+   next compare: [4:0] sprdat & 0x1F, [5] made, [6] alloc <= 0 after generate_sprites() returned (D4). */
+static void alice_cosim_spr_decide(void)
+{
+	alice_cosim_spr_req = 0;
+	if (!alice_cosim_spr_pending) {
+		return;
+	}
+	alice_cosim_spr_pending = false;
+	alice_cosim_spr_made = false;
+	handle_dmal_sprites();
+	if (alice_cosim_spr_made) {
+		const struct rgabuf *r = &rga_pipe[rga_slot_first_offset];
+		alice_cosim_spr_req = (uae_u8)(0x20 | (r->sprdat & 0x1f) | (r->alloc <= 0 ? 0x40 : 0));
+	}
+}
+
 /* generate_dma_requests(), right before the copper call (whether or not copper_enabled_thisline is
    set): the copper's per-CCK inputs. cop_dma = is_copper_dma(true) without clearing the pending flag. */
 static void alice_cosim_copper_inputs(void)
@@ -7308,6 +7394,14 @@ static void alice_cosim_rga_write(int slot, int type, uae_u16 v)
 	}
 	if ((type & (CYCLE_UHRESBPL | CYCLE_UHRESSPR)) && alice_cosim_modes[ALICE_BLOCK_dmaslot] != ALICE_OFF) {
 		return;
+	}
+	/* plan 2d-3 D7, by owner: the HDL spr makes the sprite requests while it is not off (spr.req notes the deferred
+	   decision's, alice_cosim_spr_decide()); the ext_noalloc scan then never sees a sprite request (P4) */
+	if (type & CYCLE_SPRITE) {
+		alice_cosim_spr_made = true;
+		if (alice_cosim_modes[ALICE_BLOCK_spr] != ALICE_OFF) {
+			return;
+		}
 	}
 	const int d = 2 - slot + (alice_cosim_shifted ? 1 : 0);
 	if (!alice_cosim_in_cck || d < 1 || d > 3) {
@@ -7501,6 +7595,15 @@ static void alice_cosim_init_env(void)
 		fflush(NULL);
 		_exit(2);
 	}
+	/* plan 2d-3 D4: spr's request merges into the dmaslot's pipe, its POS/CTL address is the addrgen's sprite pointer,
+	   its decision reads the bpl's sequencer (alice_cosim_init() already returns -2 for this) */
+	if (alice_cosim_modes[ALICE_BLOCK_spr] != ALICE_OFF && (alice_cosim_modes[ALICE_BLOCK_dmaslot] == ALICE_OFF ||
+		alice_cosim_modes[ALICE_BLOCK_addrgen] == ALICE_OFF || alice_cosim_modes[ALICE_BLOCK_bpl] == ALICE_OFF)) {
+		fprintf(stderr, "alice-cosim: spr needs the dmaslot, the addrgen and the bpl not off (ALICE_COSIM=%s)\n", modes);
+		alice_cosim_finish();
+		fflush(NULL);
+		_exit(2);
+	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
 		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>[,<field>...][^<hex>]@<cck>[+<count>], "
@@ -7510,6 +7613,7 @@ static void alice_cosim_init_env(void)
 	}
 	alice_cosim_on = true;
 	alice_cosim_copper_hdl = alice_cosim_modes[ALICE_BLOCK_copper] != ALICE_OFF;
+	alice_cosim_spr_defer = alice_cosim_modes[ALICE_BLOCK_spr] != ALICE_OFF;
 	atexit(alice_cosim_summary);
 	fprintf(stderr, "alice-cosim: %s\n", modes);
 	if (!alice_cosim_ce()) {
@@ -7563,6 +7667,9 @@ static void alice_cosim_cck_entry(void)
 	alice_cosim_in.bsvb = agnus_bsvb ? 1 : 0;
 	alice_cosim_in.beamcon0 = new_beamcon0;
 	alice_cosim_in.hhpos = (uae_u8)hhpos;
+	/* plan 2d-3 D4: the beam's neighbour values towards spr while the beam is off */
+	alice_cosim_in.vb_active = agnus_vb_active ? 1 : 0;
+	alice_cosim_in.vb_end_line = agnus_vb_active_end_line ? 1 : 0;
 	alice_cosim_bpl_req = false;
 }
 
@@ -7573,6 +7680,7 @@ static void alice_cosim_cck_end(void)
 	alice_cosim_in_cck = false;
 	if (alice_cosim_skip_step) {
 		alice_cosim_skip_step = false;
+		alice_cosim_spr_decide();	/* stock order: the decision still runs (D3) */
 		return;
 	}
 	alice_cck_state hdl, w;
@@ -7624,6 +7732,8 @@ static void alice_cosim_cck_end(void)
 			blk->load(&hdl, load);
 		}
 	}
+	/* plan 2d-3 D3: WinUAE's sprite decision of this CCK, after the compare and the drive loads */
+	alice_cosim_spr_decide();
 }
 #endif
 
@@ -7660,6 +7770,7 @@ static void alice_hook_reset(bool hardreset)
 			alice_cosim_reset_in_cck = true;
 		}
 		fprintf(stderr, "alice-cosim: %s reset at vpos %d (%s)\n", hardreset ? "hard" : "soft", vpos, where);
+		alice_cosim_spr_req = 0;	/* the model's spr.req (req_ev) is cleared by its reset */
 		if (hardreset) {
 			alice_cosim_reset_hard(currprefs.ntscmode ? 0 : 1);
 		} else {
@@ -10903,21 +11014,12 @@ static void start_dmal(void)
 	agnus_dmal_alloc = true;
 }
 
-static void handle_dmal(void)
+/* The sprite part of handle_dmal() (stock custom.cpp:9877-9900), factored out unchanged and called at the same place
+   (plan 2d-3 D3). The DMAL_END_MASK clear only touches bits above DMAL_SPR, which the rest of handle_dmal() and
+   shift_dmal() of an even CCK neither read nor shift; generate_sprites() writes RGA_SLOT_BPL, which no later part of
+   do_cck() touches. */
+static void handle_dmal_sprites(void)
 {
-#ifdef DEBUGGER
-	if (paula_dmal_shifter & 2) {
-		record_dma_event_data2(DMA_EVENT_DMAL, paula_dmal_shifter_cnt);
-	}
-#endif
-
-	if (!agnus_dmal_shifter && agnus_dmal_sprite_enable < 0) {
-		return;
-	}
-
-	struct rgabuf *rga = NULL;
-
-	// sprites
 	if ((agnus_hpos & 3) == 2) {
 		// only cycle when sprite block loads DMAL shifter token.
 		if (agnus_dmal_shifter & DMAL_SPR) {
@@ -10941,6 +11043,33 @@ static void handle_dmal(void)
 				agnus_dmal_sprite_enable2++;
 			}
 		}
+	}
+}
+
+static void handle_dmal(void)
+{
+#ifdef DEBUGGER
+	if (paula_dmal_shifter & 2) {
+		record_dma_event_data2(DMA_EVENT_DMAL, paula_dmal_shifter_cnt);
+	}
+#endif
+
+	if (!agnus_dmal_shifter && agnus_dmal_sprite_enable < 0) {
+		return;
+	}
+
+	struct rgabuf *rga = NULL;
+
+	// sprites
+#ifdef ALICE_COSIM
+	/* plan 2d-3 D3: while spr is not off the sprite part runs at the end of do_cck(), after the compare and the drive
+	   loads (alice_cosim_cck_end()); nothing between here and there reads or writes sprite state */
+	if (alice_cosim_spr_defer) {
+		alice_cosim_spr_pending = true;
+	} else
+#endif
+	handle_dmal_sprites();
+	if (agnus_hpos & 1) {
 		// Generate cycle allocation signal (1 CCK before DMA request)
 		agnus_dmal_alloc = false;
 		if (((paula_dmal_shifter & 4) && (agnus_dmal_shifter & ((DMAL_DSK0 | DMAL_DSK1 | DMAL_DSK2 | DMAL_AUD0 | DMAL_AUD1 | DMAL_AUD2 | DMAL_AUD3) >> 1)))
