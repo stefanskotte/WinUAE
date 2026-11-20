@@ -737,6 +737,7 @@ static bool alice_cosim_spr_pending;	/* handle_dmal() of this do_cck() reached i
 static bool alice_cosim_spr_shifter_empty;	/* plan 2e-1 D-C2: handle_dmal() of this do_cck() saw !agnus_dmal_shifter */
 static bool alice_cosim_spr_made;	/* a CYCLE_SPRITE write_rga() since the flag was cleared */
 static bool alice_cosim_blitter_hdl;	/* plan 2e-1 D3: blitter not off, its requests come from the HDL */
+static bool alice_cosim_blitter_drive;	/* plan 2e-1 Task 6: blitter in drive (is_blitter_dma: the live DMACON) */
 static struct rgabuf *alice_cosim_blt_rga;	/* plan 2e-1 D11: generate_blitter()'s write_rga() slot of this CCK */
 static uae_u16 alice_cosim_blt_reg;	/* its reg */
 static uae_u16 alice_cosim_blt_req;	/* blitter block req of this CCK (alice_cosim_blitter_req()) */
@@ -2921,6 +2922,15 @@ static int test_copper_dangerous(uae_u16 reg, bool testonly)
 static bool is_blitter_dma(void)
 {
 	bool dma = dmaen(DMA_BLITTER);
+#ifdef ALICE_COSIM
+	/* plan 2e-1 Task 6 (ledger BLT-012, R2e-4): with the blitter in drive its requests are the HDL's, and the HDL reads
+	   the live DMACON whoever wrote it. The copper-only one-cycle delay below would make WinUAE's generate_blitter()
+	   request in a CCK where the HDL does not (or miss one it makes); a drive load of the HDL's slot type cannot build
+	   the missing slot (no pointer, no pipeline bits). Shadow and off keep the delay. */
+	if (alice_cosim_blitter_drive) {
+		return dma;
+	}
+#endif
 	if (get_cycles() <= blitter_dma_change_cycle) {
 		return dma == false;
 	}
@@ -7734,6 +7744,7 @@ static void alice_cosim_init_env(void)
 	alice_cosim_copper_hdl = alice_cosim_modes[ALICE_BLOCK_copper] != ALICE_OFF;
 	alice_cosim_spr_defer = alice_cosim_modes[ALICE_BLOCK_spr] != ALICE_OFF;
 	alice_cosim_blitter_hdl = alice_cosim_modes[ALICE_BLOCK_blitter] != ALICE_OFF;
+	alice_cosim_blitter_drive = alice_cosim_modes[ALICE_BLOCK_blitter] == ALICE_DRIVE;
 	atexit(alice_cosim_summary);
 	fprintf(stderr, "alice-cosim: %s\n", modes);
 	if (!alice_cosim_ce()) {
