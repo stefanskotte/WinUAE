@@ -57,6 +57,13 @@ extern void blitter_debugdump(void);
 extern void restore_blitter_start(void);
 extern void blitter_hsync(void);
 
+#ifdef ALICE_COSIM
+/* Alice co-simulation accessors (blitter.cpp, the custom.cpp hook's blitter block; blitter_cosim_get/_load take the
+   registry struct and are declared in custom.cpp, which includes alice_cosim.h) */
+extern bool blitter_cosim_irq;
+void blitter_cosim_calc_mods(void);
+#endif
+
 void blitter_loadbdat(uae_u16 v);
 void blitter_loadcdat(uae_u16 v);
 

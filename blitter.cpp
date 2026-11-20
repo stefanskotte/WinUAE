@@ -22,6 +22,9 @@
 #include "blit.h"
 #include "savestate.h"
 #include "debug.h"
+#ifdef ALICE_COSIM
+#include "alice_cosim.h"
+#endif
 
 #define BLIT_TRACE 0
 #if BLIT_TRACE
@@ -420,8 +423,16 @@ static void markidlecycle(void)
 // (or cycle where last D write would have been if
 // ONEDOT was active)
 
+#ifdef ALICE_COSIM
+/* Alice co-simulation (custom.cpp hook, blitter block irq): blitter_interrupt() ran; cleared at do_cck() entry */
+bool blitter_cosim_irq;
+#endif
+
 static void blitter_interrupt(void)
 {
+#ifdef ALICE_COSIM
+	blitter_cosim_irq = true;
+#endif
 #ifdef DEBUGGER
 	if (debug_dma) {
 		record_dma_event(DMA_EVENT_BLITIRQ);
@@ -2758,3 +2769,139 @@ uae_u8 *save_blitter_new(size_t *len, uae_u8 *dstptr)
 }
 
 #endif /* SAVESTATE */
+
+#ifdef ALICE_COSIM
+/* Alice co-simulation (custom.cpp hook, ralice-hdl plan 2e-1 D11): the blitter's sequencer state is file-static, so the
+   hook reads and loads it here. Layouts in alice_cosim.h (ALICE_BLITTER_FIELDS). state[11]/[12] (blit_busy()) and req
+   are the hook's (custom.cpp); irq is blitter_cosim_irq. No side effects. */
+static unsigned blitter_cosim_phase(void)
+{
+	/* blit_cyclecounter: -2 -> 0, -1 -> 1, 0 -> 2, > 0 -> 3, CYCLECOUNT_FINISHED -> 4 (and the counts up from it below -2
+	   that only generate_blitter() without a blit makes, after a reset: the HDL holds 4 there) */
+	if (blit_cyclecounter > 0) {
+		return 3;
+	}
+	if (blit_cyclecounter >= -CYCLECOUNT_START) {
+		return (unsigned)(blit_cyclecounter + CYCLECOUNT_START);
+	}
+	return 4;
+}
+
+void blitter_cosim_get(alice_blitter_state *s)
+{
+	s->bltcon0 = blt_info.bltcon0;
+	s->bltcon1 = blt_info.bltcon1;
+	s->hsize = (uint16_t)blt_info.hblitsize;
+	s->vsize = (uint16_t)(blt_info.vblitsize & 0x7fff);
+	s->hcnt = (uint16_t)blitter_hcounter;
+	s->vcnt = (uint16_t)blitter_vcounter;
+	s->seq = (uint16_t)((shifter[0] ? 1 : 0) | (shifter[1] ? 2 : 0) | (shifter[2] ? 4 : 0) | (shifter[3] ? 8 : 0) |
+		(shifter_out ? 0x10 : 0) | (shifter_d_armed ? 0x20 : 0) | ((shifter_d1 & 3) << 6) | (shifter_d2 ? 0x100 : 0) |
+		((shifter_d_aga & 7) << 9) | (shifter_skip_b_old ? 0x1000 : 0) | (shifter_skip_y_old ? 0x2000 : 0));
+	const int done = blt_info.blit_count_done > 3 ? 3 : blt_info.blit_count_done;
+	s->state = (uint16_t)((blt_info.blit_main ? 1 : 0) | (done << 2) | ((blt_info.blit_queued & 7) << 4) |
+		(blitter_cosim_phase() << 7) | (blitdesc ? 0x400 : 0));
+	s->line = (uint8_t)((blitlineloop ? 1 : 0) | (blitonedot ? 2 : 0) | (blitlinepixel ? 4 : 0) | (blitlinepixel2 ? 8 : 0) |
+		((blit_ovf & 3) << 4));
+	s->irq = blitter_cosim_irq ? 1 : 0;
+}
+
+/* drive: the HDL's values into the blitter's variables. bltcon0/1 with blit_bltset()'s derived flags, without
+   blt_change_cycles and the warnings (a load is not a write): blit_ch, blitline, the fill flags, shifter_skip_b/y,
+   blit_cyclecount/blit_dmacount, bltcon0/1_next and _old. shifter_out and shifter_d_armed are the seq field's (the HDL's
+   sequencer already carries a BLTCON change's reroute); blit_ovf the line field's. A count field whose saturated value
+   agrees keeps WinUAE's (count_done above 3, the cyclecounter phases 3 and 4). state[11]/[12] are the hook's. */
+void blitter_cosim_load(const alice_blitter_state *h, uint64_t fields)
+{
+	if (fields & (ALICE_COSIM_BIT(blitter, bltcon0) | ALICE_COSIM_BIT(blitter, bltcon1))) {
+		if (fields & ALICE_COSIM_BIT(blitter, bltcon0)) {
+			blt_info.bltcon0 = h->bltcon0;
+		}
+		if (fields & ALICE_COSIM_BIT(blitter, bltcon1)) {
+			blt_info.bltcon1 = h->bltcon1;
+		}
+		bltcon0_next = bltcon0_old = blt_info.bltcon0;
+		bltcon1_next = bltcon1_old = blt_info.bltcon1;
+		blit_ch = (blt_info.bltcon0 & (BLTCHD | BLTCHC | BLTCHB | BLTCHA)) >> 8;
+		blitline = blt_info.bltcon1 & BLTLINE;
+		shifter_skip_b = (blt_info.bltcon0 & BLTCHB) == 0;
+		if (blitline) {
+			shifter_skip_y = true;
+			blitfill = 0;
+		} else {
+			blitfill = (blt_info.bltcon1 & BLTFILL) != 0;
+			blitfc = !!(blt_info.bltcon1 & BLTFC);
+			blitife = !!(blt_info.bltcon1 & BLTIFE);
+			if ((blt_info.bltcon1 & BLTFILL) == BLTFILL) {
+				blitife = 0;
+			}
+			shifter_skip_y = (blt_info.bltcon0 & (BLTCHD | BLTCHC)) != (BLTCHD | BLTCHC);
+			if (blitfill && (blt_info.bltcon0 & (BLTCHD | BLTCHC)) == BLTCHD) {
+				shifter_skip_y = false;
+			}
+		}
+		blit_cyclecount = 4 - (shifter_skip_b + shifter_skip_y);
+		blit_dmacount = ((blt_info.bltcon0 & BLTCHA) ? 1 : 0) + ((blt_info.bltcon0 & BLTCHB) ? 1 : 0) +
+			((blt_info.bltcon0 & BLTCHC) ? 1 : 0) + (((blt_info.bltcon0 & BLTCHD) && !blitline) ? 1 : 0);
+		if (blt_info.blit_main || blt_info.blit_pending) {
+			blitfill_c = blitfill;
+			blitline_c = blitline;
+		}
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, hsize)) {
+		blt_info.hblitsize = h->hsize;
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, vsize)) {
+		blt_info.vblitsize = h->vsize ? h->vsize : 0x8000;
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, hcnt)) {
+		blitter_hcounter = h->hcnt;
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, vcnt)) {
+		blitter_vcounter = h->vcnt;
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, seq)) {
+		const uint16_t q = h->seq;
+		for (int i = 0; i < 4; i++) {
+			shifter[i] = (q >> i) & 1;
+		}
+		shifter_out = (q >> 4) & 1;
+		shifter_d_armed = (q >> 5) & 1;
+		shifter_d1 = (q >> 6) & 3;
+		shifter_d2 = (q >> 8) & 1;
+		shifter_d_aga = (q >> 9) & 7;
+		shifter_skip_b_old = (q >> 12) & 1;
+		shifter_skip_y_old = (q >> 13) & 1;
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, state)) {
+		const uint16_t q = h->state;
+		blt_info.blit_main = q & 1;
+		const int done = (q >> 2) & 3;
+		if ((blt_info.blit_count_done > 3 ? 3 : blt_info.blit_count_done) != done) {
+			blt_info.blit_count_done = done;
+		}
+		blt_info.blit_queued = (q >> 4) & 7;
+		const unsigned ph = (q >> 7) & 7;
+		if (blitter_cosim_phase() != ph) {
+			blit_cyclecounter = ph == 4 ? CYCLECOUNT_FINISHED : ph == 3 ? 1 : (int)ph - CYCLECOUNT_START;
+		}
+		blitdesc = (q >> 10) & 1;
+	}
+	if (fields & ALICE_COSIM_BIT(blitter, line)) {
+		const uint8_t q = h->line;
+		blitlineloop = q & 1;
+		blitonedot = (q >> 1) & 1;
+		blitlinepixel = (q >> 2) & 1;
+		blitlinepixel2 = (q >> 3) & 1;
+		const int ovf = (q >> 4) & 3;
+		blit_ovf = ovf == 3 ? -1 : ovf;
+	}
+}
+
+/* drive (addrgen block): the blitter modulos changed, rebuild calc_mods()'s per-channel values (blit_modadda..d, blit_add)
+   that the next request takes */
+void blitter_cosim_calc_mods(void)
+{
+	calc_mods();
+}
+#endif
