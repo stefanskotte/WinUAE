@@ -7464,6 +7464,9 @@ static void alice_cosim_summary(void)
 		return;
 	}
 	alice_cosim_on = false;
+	/* plan 2d-3 Task 7 (Task 5 review M3): no further deferral once the compare stops; a decision handle_dmal() already
+	   deferred in the running do_cck() still runs at its end (do_cck(), alice_cosim_spr_decide()) */
+	alice_cosim_spr_defer = false;
 	fprintf(stderr, "alice-cosim: divergences=%llu errors=%llu reads=%llu\n",
 		(unsigned long long)alice_cosim_divergences(), (unsigned long long)alice_cosim_errors(),
 		(unsigned long long)alice_cosim_read_checks());
@@ -13618,6 +13621,8 @@ static void do_cck(bool docycles)
 #ifdef ALICE_COSIM
 	if (alice_cosim_on) {
 		alice_cosim_cck_end();
+	} else if (alice_cosim_spr_pending) {
+		alice_cosim_spr_decide();	/* deferred before alice_cosim_summary() stopped the compare in this do_cck() */
 	}
 #endif
 }
