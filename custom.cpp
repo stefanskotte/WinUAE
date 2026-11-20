@@ -734,6 +734,7 @@ static uae_u32 alice_cosim_cop_mv;	/* copper block mv of this CCK (custom_wput_c
 static bool alice_cosim_cck_clock(void);	/* cck_clock of the running do_cck() (defined after get_cck_clock()) */
 static bool alice_cosim_spr_defer;	/* plan 2d-3 D3: spr not off, handle_dmal_sprites() runs in alice_cosim_cck_end() */
 static bool alice_cosim_spr_pending;	/* handle_dmal() of this do_cck() reached its sprite part (deferred) */
+static bool alice_cosim_spr_shifter_empty;	/* plan 2e-1 D-C2: handle_dmal() of this do_cck() saw !agnus_dmal_shifter */
 static bool alice_cosim_spr_made;	/* a CYCLE_SPRITE write_rga() since the flag was cleared */
 #endif
 
@@ -7336,6 +7337,12 @@ static void alice_cosim_spr_decide(void)
 	}
 	alice_cosim_spr_pending = false;
 	alice_cosim_spr_made = false;
+	/* plan 2e-1 D-C2: handle_dmal()'s early return (!agnus_dmal_shifter && agnus_dmal_sprite_enable < 0), evaluated on
+	   the state after the drive loads: a load of the enable counter from -1 to >= 0 on an empty DMAL shifter runs the
+	   decision, as stock would on the loaded state */
+	if (alice_cosim_spr_shifter_empty && agnus_dmal_sprite_enable < 0) {
+		return;
+	}
 	handle_dmal_sprites();
 	if (alice_cosim_spr_made) {
 		const struct rgabuf *r = &rga_pipe[rga_slot_first_offset];
@@ -11057,6 +11064,15 @@ static void handle_dmal(void)
 	}
 #endif
 
+#ifdef ALICE_COSIM
+	/* plan 2e-1 D-C2: while spr is not off the decision is deferred before the early return below, and
+	   alice_cosim_spr_decide() takes that return on the enable counter after the drive loads, with the shifter state
+	   seen here (recorded, so a later shift_dmal() in this do_cck() does not change it) */
+	alice_cosim_spr_shifter_empty = !agnus_dmal_shifter;
+	if (alice_cosim_spr_defer && !agnus_dmal_shifter && agnus_dmal_sprite_enable < 0) {
+		alice_cosim_spr_pending = true;
+	}
+#endif
 	if (!agnus_dmal_shifter && agnus_dmal_sprite_enable < 0) {
 		return;
 	}
