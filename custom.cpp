@@ -7931,6 +7931,11 @@ static void alice_harness_vsync(void)
 	}
 	alice_harness_done = true;
 	if (alice_harness_shot) {
+		/* The Denise thread (MULTITHREADED_DENISE) may still be drawing the frame's last queued lines into the
+		 * buffer the screenshot reads: wait until it has drawn every queued line, so the PNG does not depend on
+		 * host scheduling (ralice-hdl plan 2e-1 Task 7: a stock Logica run under load differed in its last two
+		 * rows only, same quit CCK). Emulated state is unchanged: the flush only waits for the drawing thread. */
+		draw_denise_line_queue_flush();
 		bool ok = screenshot_save(0, alice_harness_shot);
 		fprintf(stderr, "alice-harness: frame %u screenshot %s: %s\n", alice_harness_frame,
 			alice_harness_shot, ok ? "ok" : "failed");
