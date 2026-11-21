@@ -6874,7 +6874,8 @@ void custom_cpuchange(void)
  * be held by the model (rga.fmode,fmode_bpl: the HDL's fetch width always follows FMODE). rga.vposr_read: flip bit 8 of the ID bits drive substitutes into VPOSR reads during
  * those CCKs. An unknown block or field, a malformed value, or a mask with bits beyond a faulted field's type
  * width (beam.hpos^100: hpos is 8 bits) exits 2.
- * At exit stderr gets "alice-cosim: divergences=N errors=M reads=K" (K = CPU reads compared).
+ * At exit stderr gets "alice-cosim: divergences=N errors=M reads=K blits=B bltslots=S bltd=D" (K = CPU reads
+ * compared; B, S, D the D-C4 counters).
  */
 static int alice_harness_frames_limit = -1;
 static const char *alice_harness_shot;
@@ -7634,9 +7635,11 @@ static void alice_cosim_summary(void)
 	/* plan 2d-3 Task 7 (Task 5 review M3): no further deferral once the compare stops; a decision handle_dmal() already
 	   deferred in the running do_cck() still runs at its end (do_cck(), alice_cosim_spr_decide()) */
 	alice_cosim_spr_defer = false;
-	fprintf(stderr, "alice-cosim: divergences=%llu errors=%llu reads=%llu\n",
+	/* plan 2e-2 D-C4 (R2e2-12): the blit evidence tail, WinUAE's own counts, so it holds in every mode */
+	fprintf(stderr, "alice-cosim: divergences=%llu errors=%llu reads=%llu blits=%llu bltslots=%llu bltd=%llu\n",
 		(unsigned long long)alice_cosim_divergences(), (unsigned long long)alice_cosim_errors(),
-		(unsigned long long)alice_cosim_read_checks());
+		(unsigned long long)alice_cosim_read_checks(), (unsigned long long)blitter_cosim_blits,
+		(unsigned long long)alice_cosim_blt_slots, (unsigned long long)blitter_cosim_bltd);
 	alice_cosim_finish();
 }
 
