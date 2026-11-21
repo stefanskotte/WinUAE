@@ -7016,7 +7016,17 @@ static void alice_load_dmaslot(const alice_dmaslot_state *h, uint64_t fields)
 		   bpldat/sprdat/auddat selects. A slot that gains CYCLE_AUDIO / CYCLE_DISK without a pointer (only a
 		   fault or a ledger mask can load that) gets its channel's / DSKPT, so handle_rga_out()'s *r->p = pt
 		   has a target. */
-		r->type = (r->type & ~0x7ffu) | (h->out_type & 0x7ff);
+		uint32_t type = (r->type & ~0x7ffu) | (h->out_type & 0x7ff);
+		/* plan 2e-1 final review I1: a CYCLE_BLITTER bit on a slot WinUAE's generate_blitter() did not build has
+		   no rgabuf behind it (clear_rga() sets p = NULL and leaves a stale bltdat), so process_blitter() would
+		   execute a stale descriptor through *rga->p = pt. The bit is not loaded and the run fails with an
+		   error line; the compare has reported the slot's divergence. A slot that loses the bit is safe (the
+		   blitter and addrgen drive loads restore the pointers). */
+		if ((type & CYCLE_BLITTER) && !(r->type & CYCLE_BLITTER)) {
+			type &= ~(uint32_t)CYCLE_BLITTER;
+			alice_cosim_error("blt_slot_unbacked", alice_cosim_cck_index);
+		}
+		r->type = type;
 		if ((r->type & CYCLE_AUDIO) && !r->p) {
 			r->p = audio_cosim_pt(r->auddat & 3);
 		} else if ((r->type & CYCLE_DISK) && !r->p) {
