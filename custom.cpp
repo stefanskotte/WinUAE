@@ -6739,6 +6739,8 @@ void custom_cpuchange(void)
  *   ALICE_COSIM=beam:shadow,refresh:drive,...  block modes (blocks of the registry); unset or every block off = stock behaviour
  *   ALICE_COSIM_LEDGER=path             divergence ledger (default <repo>/sim/divergences.yaml)
  *   ALICE_COSIM_REPORT=path             JSON-lines divergence report (default: none)
+ *   ALICE_COSIM_TRACE_RESET=1           at every reset an "alice-trace:" line with WinUAE's blit_main and blit_queued as
+ *                                       blitter_reset() found them, in any mode (ralice-hdl plan 2e-2 Task 5)
  * The blocks are those of the registry in alice_cosim.h (ALICE_COSIM_BLOCKS); each has a
  * hand-written alice_read_<block>() and alice_load_<block>() below, and the hook's block table
  * is generated from the registry.
@@ -7948,6 +7950,20 @@ static void alice_hook_reset(bool hardreset)
 #endif
 	}
 #ifdef ALICE_COSIM
+	{
+		/* ralice-hdl plan 2e-2 Task 5 (D-C3 guard, test_bltdata_rom_reset_lands_idle): ALICE_COSIM_TRACE_RESET=1 prints
+		   WinUAE's blitter state as blitter_reset() found it, in any mode (also with ALICE_COSIM unset) */
+		static int trace = -1;
+		if (trace < 0) {
+			const char *t = getenv("ALICE_COSIM_TRACE_RESET");
+			trace = t && strcmp(t, "1") == 0;
+		}
+		if (trace) {
+			fprintf(stderr, "alice-trace: %s reset at frame %u vpos %d blit_main %d blit_queued %d\n",
+				hardreset ? "hard" : "soft", alice_harness_frame, vpos, blitter_cosim_reset_main,
+				blitter_cosim_reset_queued);
+		}
+	}
 	if (alice_cosim_on) {
 		const char *where = "between CCKs";
 		if (alice_cosim_in_cck) {

@@ -67,6 +67,8 @@ void blitter_cosim_calc_mods(void);
 extern bool bltdata_cosim_hdl;
 void bltdata_cosim_cck_entry(void);
 extern uint64_t blitter_cosim_blits, blitter_cosim_bltd;
+/* ralice-hdl plan 2e-2 Task 5: blit_main and blit_queued as blitter_reset() found them (ALICE_COSIM_TRACE_RESET) */
+extern int blitter_cosim_reset_main, blitter_cosim_reset_queued;
 #endif
 
 void blitter_loadbdat(uae_u16 v);

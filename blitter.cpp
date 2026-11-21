@@ -482,6 +482,7 @@ static void blitter_done_all(bool all)
 static uint32_t bltdata_cosim_dwr;
 static uint16_t bltdata_cosim_dwr_data;
 uint64_t blitter_cosim_blits, blitter_cosim_bltd;
+int blitter_cosim_reset_main, blitter_cosim_reset_queued;
 #endif
 
 static void blit_chipmem_agnus_wput(uaecptr addr, uae_u32 w, uae_u32 typemask)
@@ -2333,6 +2334,10 @@ void blitter_save_trace(void)
 
 void blitter_reset(void)
 {
+#ifdef ALICE_COSIM
+	blitter_cosim_reset_main = blt_info.blit_main;	/* ralice-hdl plan 2e-2 Task 5: the reset-guard trace (custom.cpp) */
+	blitter_cosim_reset_queued = blt_info.blit_queued;
+#endif
 	blt_info.blt_ch_cycles[0] = blt_info.blt_ch_cycles[1] = blt_info.blt_ch_cycles[2] = blt_info.blt_ch_cycles[3] = 0;
 	blt_info.blt_mod_cycles[0] = blt_info.blt_mod_cycles[1] = blt_info.blt_mod_cycles[2] = blt_info.blt_mod_cycles[3] = 0;
 	blitter_cycle_exact = currprefs.blitter_cycle_exact;
