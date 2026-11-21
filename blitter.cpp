@@ -475,12 +475,26 @@ static void blitter_done_all(bool all)
 	}
 }
 
+#ifdef ALICE_COSIM
+/* Alice co-simulation (custom.cpp hook, bltdata block, ralice-hdl plan 2e-2 D9): this CCK's D write, (addr & 0x1FFFFE) | 1
+   and the word written (after the DOFF substitution), cleared at do_cck() entry (bltdata_cosim_cck_entry()); D-C4: the
+   blit starts (do_blitter() on the cycle-exact path) and the D writes since init, read by the hook's summary */
+static uint32_t bltdata_cosim_dwr;
+static uint16_t bltdata_cosim_dwr_data;
+uint64_t blitter_cosim_blits, blitter_cosim_bltd;
+#endif
+
 static void blit_chipmem_agnus_wput(uaecptr addr, uae_u32 w, uae_u32 typemask)
 {
 	if (!(log_blitter & 4)) {
 		if (blit_dof) {
 			w = regs.chipset_latch_rw;
 		}
+#ifdef ALICE_COSIM
+		bltdata_cosim_dwr = (addr & 0x1ffffe) | 1;
+		bltdata_cosim_dwr_data = (uint16_t)w;
+		blitter_cosim_bltd++;
+#endif
 #ifdef DEBUGGER
 		debug_putpeekdma_chipram(addr, w, typemask, 0x000);
 #endif
@@ -2145,6 +2159,9 @@ void do_blitter(int copper, uaecptr pc)
 			blt_info.blit_pending = 0;
 			blt_info.blit_main = 1;
 			blt_info.blit_queued = BLITTER_MAX_PIPELINED_CYCLES;
+#ifdef ALICE_COSIM
+			blitter_cosim_blits++;	/* plan 2e-2 D-C4 */
+#endif
 		}
 		return;
 	}
@@ -2771,6 +2788,9 @@ uae_u8 *save_blitter_new(size_t *len, uae_u8 *dstptr)
 #endif /* SAVESTATE */
 
 #ifdef ALICE_COSIM
+/* plan 2e-2: the bltdata block is not off (custom.cpp hook init): blitfc is its field, not the BLTCON load's */
+bool bltdata_cosim_hdl;
+
 /* Alice co-simulation (custom.cpp hook, ralice-hdl plan 2e-1 D11): the blitter's sequencer state is file-static, so the
    hook reads and loads it here. Layouts in alice_cosim.h (ALICE_BLITTER_FIELDS). state[11]/[12] (blit_busy()) and req
    are the hook's (custom.cpp); irq is blitter_cosim_irq. No side effects. */
@@ -2830,7 +2850,10 @@ void blitter_cosim_load(const alice_blitter_state *h, uint64_t fields)
 			blitfill = 0;
 		} else {
 			blitfill = (blt_info.bltcon1 & BLTFILL) != 0;
-			blitfc = !!(blt_info.bltcon1 & BLTFC);
+			/* plan 2e-2: while the bltdata block is not off blitfc is its flags[0] (its own drive load) */
+			if (!bltdata_cosim_hdl) {
+				blitfc = !!(blt_info.bltcon1 & BLTFC);
+			}
 			blitife = !!(blt_info.bltcon1 & BLTIFE);
 			if ((blt_info.bltcon1 & BLTFILL) == BLTFILL) {
 				blitife = 0;
@@ -2843,10 +2866,6 @@ void blitter_cosim_load(const alice_blitter_state *h, uint64_t fields)
 		blit_cyclecount = 4 - (shifter_skip_b + shifter_skip_y);
 		blit_dmacount = ((blt_info.bltcon0 & BLTCHA) ? 1 : 0) + ((blt_info.bltcon0 & BLTCHB) ? 1 : 0) +
 			((blt_info.bltcon0 & BLTCHC) ? 1 : 0) + (((blt_info.bltcon0 & BLTCHD) && !blitline) ? 1 : 0);
-		if (blt_info.blit_main || blt_info.blit_pending) {
-			blitfill_c = blitfill;
-			blitline_c = blitline;
-		}
 	}
 	if (fields & ALICE_COSIM_BIT(blitter, hsize)) {
 		blt_info.hblitsize = h->hsize;
@@ -2887,6 +2906,13 @@ void blitter_cosim_load(const alice_blitter_state *h, uint64_t fields)
 		}
 		blitdesc = (q >> 10) & 1;
 	}
+	/* plan 2e-2 D-C2: blit_bltset()'s debugger copies (record_dma_blit's tags only) follow a BLTCON load, tested against
+	   blit_main as the state load above left it (it ran before this in plan 2e-1, against the pre-load blit_main) */
+	if ((fields & (ALICE_COSIM_BIT(blitter, bltcon0) | ALICE_COSIM_BIT(blitter, bltcon1))) &&
+		(blt_info.blit_main || blt_info.blit_pending)) {
+		blitfill_c = blitfill;
+		blitline_c = blitline;
+	}
 	if (fields & ALICE_COSIM_BIT(blitter, line)) {
 		const uint8_t q = h->line;
 		blitlineloop = q & 1;
@@ -2903,5 +2929,65 @@ void blitter_cosim_load(const alice_blitter_state *h, uint64_t fields)
 void blitter_cosim_calc_mods(void)
 {
 	calc_mods();
+}
+
+/* bltdata (ralice-hdl plan 2e-2 D9): the datapath state, blineb, blitfc and blit_dof file-static here; layout in
+   alice_cosim.h (ALICE_BLTDATA_FIELDS). dwr/dwr_data are this CCK's D write noted in blit_chipmem_agnus_wput(). No side
+   effects. */
+void bltdata_cosim_cck_entry(void)
+{
+	bltdata_cosim_dwr = 0;
+	bltdata_cosim_dwr_data = 0;
+}
+
+void bltdata_cosim_get(alice_bltdata_state *s)
+{
+	s->afwm = blt_info.bltafwm;
+	s->alwm = blt_info.bltalwm;
+	s->adat = blt_info.bltadat;
+	s->bdat = blt_info.bltbdat;
+	s->cdat = blt_info.bltcdat;
+	s->aold = blt_info.bltaold;
+	s->bold = blt_info.bltbold;
+	s->bhold = blt_info.bltbhold;
+	s->ahold2 = blt_info.bltahold2;
+	s->bhold2 = blt_info.bltbhold2;
+	s->chold2 = blt_info.bltchold2;
+	s->ddat = blt_info.bltddat;
+	s->ddatl = blt_info.bltddatl;
+	s->lineb = blineb;
+	s->flags = (uint8_t)((blitfc ? 1 : 0) | (blit_dof ? 2 : 0));
+	s->bzero = blt_info.blitzero ? 1 : 0;
+	s->dwr = bltdata_cosim_dwr;
+	s->dwr_data = bltdata_cosim_dwr_data;
+}
+
+/* drive: the HDL's values into the datapath's variables. A load is not a write: it stamps no blt_change_cycles and runs
+   no doblit_last (R2e2-8); dwr and dwr_data are compare-only. */
+void bltdata_cosim_load(const alice_bltdata_state *h, uint64_t fields)
+{
+#define ALICE_BD_LOAD_(field, var) if (fields & ALICE_COSIM_BIT(bltdata, field)) { var = h->field; }
+	ALICE_BD_LOAD_(afwm, blt_info.bltafwm)
+	ALICE_BD_LOAD_(alwm, blt_info.bltalwm)
+	ALICE_BD_LOAD_(adat, blt_info.bltadat)
+	ALICE_BD_LOAD_(bdat, blt_info.bltbdat)
+	ALICE_BD_LOAD_(cdat, blt_info.bltcdat)
+	ALICE_BD_LOAD_(aold, blt_info.bltaold)
+	ALICE_BD_LOAD_(bold, blt_info.bltbold)
+	ALICE_BD_LOAD_(bhold, blt_info.bltbhold)
+	ALICE_BD_LOAD_(ahold2, blt_info.bltahold2)
+	ALICE_BD_LOAD_(bhold2, blt_info.bltbhold2)
+	ALICE_BD_LOAD_(chold2, blt_info.bltchold2)
+	ALICE_BD_LOAD_(ddat, blt_info.bltddat)
+	ALICE_BD_LOAD_(ddatl, blt_info.bltddatl)
+	ALICE_BD_LOAD_(lineb, blineb)
+#undef ALICE_BD_LOAD_
+	if (fields & ALICE_COSIM_BIT(bltdata, flags)) {
+		blitfc = h->flags & 1;
+		blit_dof = (h->flags >> 1) & 1;
+	}
+	if (fields & ALICE_COSIM_BIT(bltdata, bzero)) {
+		blt_info.blitzero = h->bzero & 1;
+	}
 }
 #endif

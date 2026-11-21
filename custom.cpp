@@ -6845,6 +6845,15 @@ void custom_cpuchange(void)
  * finishcycle_dmacon/_copper) and line; the blitter pointers (WinUAE's bits outside 0x1FFFFE kept) and modulos (bltxmod
  * and bltxmod_next, then calc_mods()) only while the blitter is not off. The blitter not off with the dmaslot, the addrgen
  * or the copper off is refused (exit 2, init -2).
+ * Blitter datapath (ralice-hdl plan 2e-2): block state bltdata = blitter.cpp's accessors bltdata_cosim_get()/_load()
+ * (blt_info's data registers and holds, blineb, blitfc, blit_dof, blitzero; layout in alice_cosim.h) and this CCK's D
+ * write (dwr, dwr_data: noted in blit_chipmem_agnus_wput(), cleared at do_cck() entry by bltdata_cosim_cck_entry());
+ * addrgen bltdptl & 0x1FFFFE. The per-CCK input bzero is gone (ABI 12): DMACONR's BZERO is the bltdata block's. While
+ * bltdata is not off its reads come through chip_data at alice_cosim_bus_addr() (the HDL's blitter read address for a
+ * datapath read slot, D3), and the blitter's BLTCON drive load leaves blitfc (bltdata_cosim_hdl). Drive loads every
+ * field but dwr and dwr_data, without blt_change_cycles or a doblit_last (R2e2-8); bltdptl into blt_info.bltdptl while
+ * the blitter is not off. bltdata not off with the blitter off is refused (exit 2, init -2). D-C4 counters: blit starts
+ * (blitter_cosim_blits), allocated blitter slots (alice_cosim_blt_slots) and D writes (blitter_cosim_bltd).
  * Reset: custom_reset() resets the model (hard reset: LOF cleared too, as lof_store, and the four UHRES window
  * comparators loaded with $7FF, as custom_reset's $7FFF); the next
  * end-of-do_cck() step starts from it. Between CCKs (power-up, the 68k RESET instruction:
@@ -7184,6 +7193,8 @@ static void alice_read_addrgen(alice_addrgen_state *s)
 	s->bltbmod = (uae_u16)blt_info.bltbmod & 0xfffe;
 	s->bltcmod = (uae_u16)blt_info.bltcmod & 0xfffe;
 	s->bltdmod = (uae_u16)blt_info.bltdmod & 0xfffe;
+	/* plan 2e-2 D9: line mode's D address latch (blitter.cpp:1621-1622) */
+	s->bltdptl = blt_info.bltdptl & 0x1ffffe;
 }
 
 /* drive: the HDL's pointers into WinUAE's registers (WinUAE's bits outside 0x1FFFFE kept), the modulos, and the
@@ -7256,6 +7267,9 @@ static void alice_load_addrgen(const alice_addrgen_state *h, uint64_t fields)
 		}
 		if (mods) {
 			blitter_cosim_calc_mods();
+		}
+		if (fields & ALICE_COSIM_BIT(addrgen, bltdptl)) {
+			alice_cosim_load_ptr(&blt_info.bltdptl, h->bltdptl);	/* plan 2e-2 D9 */
 		}
 	}
 }
@@ -7425,6 +7439,24 @@ static void alice_load_blitter(const alice_blitter_state *h, uint64_t fields)
 	}
 }
 
+/* plan 2e-2 D-C4: allocated blitter slots since start-up (write_rga() with CYCLE_BLITTER, alloc > 0 after
+   generate_blitter() returned); with blitter_cosim_blits and blitter_cosim_bltd (blitter.cpp) */
+static uint64_t alice_cosim_blt_slots;
+
+/* bltdata (plan 2e-2 D9): blitter.cpp's accessors (blineb, blitfc and blit_dof are file-static there); dwr/dwr_data are
+   its note of this CCK's D write (blit_chipmem_agnus_wput) */
+void bltdata_cosim_get(alice_bltdata_state *s);
+void bltdata_cosim_load(const alice_bltdata_state *s, uint64_t fields);
+static void alice_read_bltdata(alice_bltdata_state *s)
+{
+	bltdata_cosim_get(s);
+}
+
+static void alice_load_bltdata(const alice_bltdata_state *h, uint64_t fields)
+{
+	bltdata_cosim_load(h, fields);
+}
+
 /* generate_dma_requests(), after generate_blitter(): the blitter block's req of this CCK, from its write_rga() slot
    (alice_cosim_rga_write()): [8:0] reg [11:9] c (bltdat & 7) [12] made [13] idle (alloc -1) [14] ADDMOD
    (BLITTER_PIPELINE_ADDMOD 0x10, blitter.cpp) */
@@ -7437,6 +7469,9 @@ static void alice_cosim_blitter_req(void)
 	const struct rgabuf *r = alice_cosim_blt_rga;
 	alice_cosim_blt_req = (uae_u16)((alice_cosim_blt_reg & 0x1ff) | ((r->bltdat & 7) << 9) | 0x1000 |
 		(r->alloc < 0 ? 0x2000 : 0) | ((r->bltdat & 0x10) ? 0x4000 : 0));
+	if (r->alloc > 0) {
+		alice_cosim_blt_slots++;	/* plan 2e-2 D-C4: an allocated blitter slot */
+	}
 	alice_cosim_blt_rga = NULL;
 }
 
@@ -7746,6 +7781,13 @@ static void alice_cosim_init_env(void)
 		fflush(NULL);
 		_exit(2);
 	}
+	/* plan 2e-2 D9: the datapath takes the HDL blitter's descriptor and strobes (alice_cosim_init() already returns -2) */
+	if (alice_cosim_modes[ALICE_BLOCK_bltdata] != ALICE_OFF && alice_cosim_modes[ALICE_BLOCK_blitter] == ALICE_OFF) {
+		fprintf(stderr, "alice-cosim: bltdata needs the blitter not off (ALICE_COSIM=%s)\n", modes);
+		alice_cosim_finish();
+		fflush(NULL);
+		_exit(2);
+	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
 		fprintf(stderr, "alice-cosim: bad ALICE_COSIM_FAULT=%s (want <block>.<field>[,<field>...][^<hex>]@<cck>[+<count>], "
@@ -7757,6 +7799,7 @@ static void alice_cosim_init_env(void)
 	alice_cosim_copper_hdl = alice_cosim_modes[ALICE_BLOCK_copper] != ALICE_OFF;
 	alice_cosim_spr_defer = alice_cosim_modes[ALICE_BLOCK_spr] != ALICE_OFF;
 	alice_cosim_blitter_hdl = alice_cosim_modes[ALICE_BLOCK_blitter] != ALICE_OFF;
+	bltdata_cosim_hdl = alice_cosim_modes[ALICE_BLOCK_bltdata] != ALICE_OFF;
 	alice_cosim_blitter_live_dmacon = alice_cosim_modes[ALICE_BLOCK_blitter] != ALICE_OFF &&
 		(alice_cosim_modes[ALICE_BLOCK_blitter] == ALICE_DRIVE || alice_cosim_modes[ALICE_BLOCK_dmaslot] == ALICE_DRIVE);
 	atexit(alice_cosim_summary);
@@ -7821,6 +7864,7 @@ static void alice_cosim_cck_entry(void)
 	blitter_cosim_irq = false;
 	alice_cosim_blt_rga = NULL;
 	alice_cosim_blt_req = 0;
+	bltdata_cosim_cck_entry();	/* plan 2e-2 D9: this CCK's D write (bltdata dwr/dwr_data) */
 }
 
 /* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
@@ -7837,7 +7881,6 @@ static void alice_cosim_cck_end(void)
 	alice_resync resync;
 	alice_cosim_in.dmal = (paula_dmal_shifter & 1) ? 1 : 0;	/* handle_dmal()'s & 2, shifted since */
 	alice_cosim_in.bbusy = blit_busy(true) ? 1 : 0;		/* DMACONR(), custom.cpp:2317-2321 stock */
-	alice_cosim_in.bzero = blt_info.blitzero ? 1 : 0;
 	alice_cosim_in.cck_clock = alice_cosim_cck_clock() ? 1 : 0;	/* get_cck_clock() at do_cck() entry */
 	/* requests the caller left without allocation (alloc <= 0 after write_rga()); after shift_rga()
 	   the d = 1, 2, 3 slots are OUT, IN and the first (BPL) position */
@@ -7908,9 +7951,14 @@ static void alice_hook_reset(bool hardreset)
 	if (alice_cosim_on) {
 		const char *where = "between CCKs";
 		if (alice_cosim_in_cck) {
-			/* part-way through do_cck(): step the model through this CCK first (not compared) */
+			/* part-way through do_cck(): step the model through this CCK first (not compared). Its inputs are all 0
+			   but chip_data, read at do_cck() entry (ralice-hdl plan 2e-2 Task 4: the word a datapath read of this
+			   CCK takes; the blit the sheet keeps across the reset holds it, WUI-015) */
 			alice_cck_state discard;
-			alice_cosim_step(alice_cosim_cck_index, NULL, &discard);
+			alice_cck_inputs in_reset;
+			memset(&in_reset, 0, sizeof in_reset);
+			in_reset.chip_data = alice_cosim_in.chip_data;
+			alice_cosim_step(alice_cosim_cck_index, &in_reset, &discard);
 			alice_cosim_skip_step = (uint64_t)currcycle_cck != alice_cosim_cck_index;	/* after inc_cck() */
 			where = alice_cosim_skip_step ? "in do_cck after inc_cck" : "in do_cck before inc_cck";
 			if (alice_cosim_skip_step) {

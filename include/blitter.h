@@ -62,6 +62,11 @@ extern void blitter_hsync(void);
    registry struct and are declared in custom.cpp, which includes alice_cosim.h) */
 extern bool blitter_cosim_irq;
 void blitter_cosim_calc_mods(void);
+/* ralice-hdl plan 2e-2: bltdata block not off (blitfc is its field); this CCK's D write cleared at do_cck() entry; D-C4
+   counters (blit starts on the cycle-exact path, D writes) since start-up */
+extern bool bltdata_cosim_hdl;
+void bltdata_cosim_cck_entry(void);
+extern uint64_t blitter_cosim_blits, blitter_cosim_bltd;
 #endif
 
 void blitter_loadbdat(uae_u16 v);
