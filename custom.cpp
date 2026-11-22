@@ -6766,7 +6766,8 @@ void custom_cpuchange(void)
  * it. A DMAL slot made without allocation by write_rga_alloc() (68000 safecpu() only, DMA-003) is an
  * error line (dmaslot_alloc_without_request).
  * Block state read at the end of do_cck(): refresh = refptr & 0x1fffff, get_strobe_reg(0/1);
- * dmaslot = rga_pipe[rga_slot_out_offset] (.reg, .type & 0x7ff, .alloc > 0), dmacon & 0x07ff.
+ * dmaslot = rga_pipe[rga_slot_out_offset] (.reg, .type & 0x7ff, .alloc > 0), dmacon & 0x07ff; dmaslot.out_exec =
+ * that slot's .alloc != 0 (compare-only, never loaded; not compared while spr is off, ralice-hdl plan 2f-1 D11).
  * Drive loads (Ruling 2b-7): refptr; rga_pipe[OUT] .alloc (0/1), .reg and .type (plan 2d-1: the type
  * since the addrgen; a slot that gains CYCLE_AUDIO / CYCLE_DISK without a pointer gets the channel's pointer /
  * DSKPT as r->p); dmacon = HDL | (dmacon & 0x6000) (DMACONR()'s BBUSY/BZERO kept; a load
@@ -7006,6 +7007,9 @@ static void alice_read_dmaslot(alice_dmaslot_state *s)
 	s->out_reg = r->reg;
 	s->out_type = r->type & 0x7ff;
 	s->out_alloc = r->alloc > 0 ? 1 : 0;
+	/* compare-only (ralice-hdl plan 2f-1 D11): the slot executes, check_rga_out() (alloc != 0: allocated, blitter
+	   idle -1, copper dummy -2; not a sprite switched on at its decision cycle, 0); never loaded */
+	s->out_exec = r->alloc != 0 ? 1 : 0;
 	s->dmacon = dmacon & 0x07ff;
 	/* compare-only: the IN slot the next CCK's requesters test (check_rga_free_slot_in()) */
 	s->in_free = rga_pipe[rga_slot_in_offset].alloc <= 0 ? 1 : 0;
