@@ -751,6 +751,7 @@ static struct rgabuf *alice_cosim_blt_rga;	/* plan 2e-1 D11: generate_blitter()'
 static uae_u16 alice_cosim_blt_reg;	/* its reg */
 static uae_u16 alice_cosim_blt_req;	/* blitter block req of this CCK (alice_cosim_blitter_req()) */
 static void alice_pt_move(int reg, uae_u32 value);	/* ralice-hdl plan 2f-2 D2: PT_MOVE */
+static bool alice_pin_defer_copper(uaecptr pt, uaecptr addr, uae_u32 value);	/* plan 2f-2 D3: pin timing */
 #endif
 
 struct rgabuf *write_rga(int slot, int type, uae_u16 v, uae_u32 *p)
@@ -4377,6 +4378,12 @@ static void custom_wput_copper(uaecptr pt, uaecptr addr, uae_u32 value, int noge
 	/* copper block mv: this CCK's MOVE (reg, value) */
 	alice_cosim_cop_mv = 0x80000000u | ((uae_u32)reg << 16) | (value & 0xffff);
 	alice_pt_move(reg, value);
+	/* plan 2f-2 D3: in pin timing a MOVE to an Alice register acts at the entry of the next do_cck(), both its Agnus and
+	   its Lisa (write_drga) half (alice_pin_apply_copper()) */
+	if (alice_pin_defer_copper(pt, addr, value)) {
+		copper_access = 0;
+		return;
+	}
 #endif
 	if (c & 1) {
 		custom_wput_1(addr, value, 1 | 0x8000);
@@ -7650,9 +7657,9 @@ static const struct alice_cosim_block alice_cosim_blocks[ALICE_BLOCK_COUNT] = { 
 
 /* ---- Pin-trace export (ralice-hdl plan 2f-2 D2, Task 3) ----
  * ALICE_PINTRACE=<path> writes the pin trace of the run (cosim/pintrace.h, D1) to <path> (a file or a FIFO). It needs
- * every block in shadow and the pin-timing build (D3); without them the hook refuses (one error line, exit 2). Until the
- * pin-timing build exists (Task 4) ALICE_PINTRACE_ALLOW_MV0=1 lets the MV_NEXT = 0 build write the trace, with header
- * timing 0; it changes nothing else.
+ * every block in shadow and the pin-timing build (D3, build-cosim-pin: the library refuses the MV_NEXT = 0 build's
+ * trace runs with init -7); without them the hook refuses (one error line, exit 2). The header has timing 1: the run
+ * defers every Alice-register write by one CCK (pin timing, below).
  * Trace CCK: currcycle_cck - alice_pt_base, alice_pt_base = currcycle_cck at the power-up hard reset (trace CCK 0 is the
  * first do_cck() after it). alice_pintrace_next_cck is 0 there and the finished CCK's index + 1 after each do_cck().
  * Records:
@@ -7686,6 +7693,8 @@ static const struct alice_cosim_block alice_cosim_blocks[ALICE_BLOCK_COUNT] = { 
  * A pt_write() error is an error line (pintrace_write) and ends the trace; WinUAE runs on.
  */
 static bool alice_pt_on;		/* ALICE_PINTRACE accepted */
+static bool alice_pin_on;		/* pin timing (D3, Task 4): Alice-register writes deferred one CCK */
+static uint64_t alice_pin_count[3];	/* deferred writes per source (cpu, copper, copjmp) */
 static const char *alice_pt_path;
 static pt_writer *alice_pt;		/* open writer */
 static bool alice_pt_used;		/* the trace was opened (summary tail) */
@@ -8049,6 +8058,189 @@ static void alice_pt_finish(void)
 		(unsigned long long)alice_pt_kind_count[PT_IRQ], (unsigned long long)alice_pt_kind_count[PT_FRAME],
 		(unsigned long long)alice_pt_kind_count[PT_RESET], (unsigned long long)alice_pt_kind_count[PT_END],
 		(unsigned long long)alice_pt_cpu_skipped);
+	fprintf(stderr, "alice-pintrace: deferred cpu=%llu copper=%llu copjmp=%llu\n", (unsigned long long)alice_pin_count[0],
+		(unsigned long long)alice_pin_count[1], (unsigned long long)alice_pin_count[2]);
+}
+
+/* ---- Pin timing (ralice-hdl plan 2f-2 D3, Task 4; R2f2-2) ----
+ * While ALICE_PINTRACE is set (alice_pin_on) every write to an Alice register (ALICE_COSIM_WRITE_REGS: every address an
+ * HDL block decodes) acts one CCK later than WinUAE would act on it, as on the pin top: a CPU write latched in CCK n is
+ * written in tick 0 of n + 1 (alice_pads T_CPU_WR, R2f-7 as built), a copper MOVE fetched in n is written at tick 10 of
+ * n + 1 (R2f-20; PIN_MV_TICK, COP_MV_NEXT = 1 in the pin-timing library). Deferral points:
+ *   custom_wput_1()          a CPU write (also the write of a CPU read of a write-only register, custom_wget_1()), queued
+ *                            with its noget;
+ *   custom_wget_1()          a CPU read of COPJMP1/2 (the strobe never passes custom_wput_1()): WinUAE's COPJMP() and the
+ *                            model's strobe (alice_cosim_reg_write(addr, 0)), queued together; the pin top strobes a write
+ *                            of 0 at T_CPU_WR as for a CPU write (alice_pads, Q-F8);
+ *   custom_wput_copper()     a copper MOVE, queued with its pt: both its Agnus (custom_wput_1 with copper_access) and its
+ *                            Lisa half (write_drga / custom_wput_dma64). A register Lisa or Paula share is deferred as a
+ *                            whole (D3): WinUAE's Lisa and Paula copies move by one CCK too, a trace-mode convention
+ *                            recorded as header timing 1, not a WinUAE inaccuracy.
+ * Apply (alice_pin_apply_cpu(), alice_pin_apply_copper()), in order, through custom_wput_1() with ALICE_PIN_NODEFER:
+ *   the CPU entry of CCK n (queued before do_cck() n) at the end of do_cck() n (alice_cosim_cck_end(): after the step, the
+ *     compare and the CCK's trace records): the model gets it in step n + 1 (ticks 0..13), WinUAE's state in the compare
+ *     of n + 1;
+ *   the copper entry of CCK n (its IR2, inside do_cck() n) at the entry of do_cck() n + 1 (alice_cosim_cck_entry(), first),
+ *     after the CPU access of n + 1: a CPU read in n + 1 returns the value before the MOVE, as the pin top's read data
+ *     (T_RDATA = 4) is taken before the MOVE's write (PIN_MV_TICK = 10); a CPU write in n + 1 acts after it (tick 0 of
+ *     n + 2 on the pin top). The HDL copper writes its own MOVE in step n + 1 (MV_NEXT = 1, tick 14; the 2f-1 lockstep
+ *     proves 14 = 10); its compare-only mv stays the IR2 event of n (alice_copper mv_ev, both MV_NEXT builds), so the hook's
+ *     alice_cosim_cop_mv does not move.
+ * PT_CPU and PT_MOVE keep the CCK of the bus cycle (D1); the CPU register word is taken at the cycle.
+ * Bound: one CPU entry and one copper entry at a time, one entry per CCK. A CPU cycle takes a free OUT slot and a copper
+ * IR2 its own, so they cannot share a CCK; pending together are at most the copper entry of n and the CPU entry of n + 1.
+ * A second entry of one kind before its apply means the hook's CCK attribution or the copper timing is wrong: an error
+ * line (pintrace_defer_overflow) and exit 2. A reset drops the queue (the replay refuses resets, R2f2-6).
+ * ALICE_PINTRACE_DEFER=<list> (diagnosis only; default "cpu,copper"): the halves deferred, cpu (the CPU writes and the
+ * COPJMP read strobe), copper, or none (R2f2-2's cost-if-wrong: one flag per half). The header has timing 1 only with
+ * both; any other value of the list is refused (exit 2).
+ * ALICE_PINTRACE_DEFER_LOG=1 prints one line per applied entry ("alice-pintrace: defer cck <n> <cpu|copper|copjmp>
+ * $<reg> $<data>", n the trace CCK of its bus cycle), for tests/replay/test_pin_timing.py.
+ */
+#define ALICE_PIN_NODEFER 0x4000	/* custom_wput_1() noget flag: an apply's replay */
+enum { ALICE_PIN_CPU, ALICE_PIN_COPPER, ALICE_PIN_COPJMP };
+struct alice_pin_entry {
+	bool valid;
+	uint8_t src;
+	uae_u16 addr, value;
+	int noget;
+	uaecptr pt;
+	uint64_t cck;		/* trace CCK of the bus cycle */
+};
+static bool alice_pin_log;
+static bool alice_pin_cpu = true, alice_pin_copper = true;	/* ALICE_PINTRACE_DEFER */
+static bool alice_pin_reg[256];		/* ALICE_COSIM_WRITE_REGS by word address */
+static struct alice_pin_entry alice_pin_q_cpu, alice_pin_q_cop;
+static const char *const alice_pin_src_name[3] = { "cpu", "copper", "copjmp" };
+
+static void alice_pin_init(void)
+{
+#define ALICE_PIN_REG_(a) alice_pin_reg[((a) & 0x1fe) >> 1] = true;
+	ALICE_COSIM_WRITE_REGS(ALICE_PIN_REG_)
+#undef ALICE_PIN_REG_
+	const char *l = getenv("ALICE_PINTRACE_DEFER_LOG");
+	alice_pin_log = l && !strcmp(l, "1");
+	const char *d = getenv("ALICE_PINTRACE_DEFER");
+	if (d && *d) {
+		alice_pin_cpu = !strcmp(d, "cpu,copper") || !strcmp(d, "copper,cpu") || !strcmp(d, "cpu");
+		alice_pin_copper = !strcmp(d, "cpu,copper") || !strcmp(d, "copper,cpu") || !strcmp(d, "copper");
+		if (!alice_pin_cpu && !alice_pin_copper && strcmp(d, "none")) {
+			fprintf(stderr, "alice-cosim: bad ALICE_PINTRACE_DEFER=%s (want cpu,copper | cpu | copper | none)\n", d);
+			alice_cosim_finish();
+			fflush(NULL);
+			_exit(2);
+		}
+		fprintf(stderr, "alice-pintrace: deferral cpu %d copper %d (ALICE_PINTRACE_DEFER, diagnosis)\n", alice_pin_cpu,
+			alice_pin_copper);
+	}
+	alice_pin_on = true;
+}
+
+static void alice_pin_drop(void)
+{
+	alice_pin_q_cpu.valid = alice_pin_q_cop.valid = false;
+}
+
+static bool alice_pin_push(uint8_t src, uae_u16 addr, uae_u16 value, int noget, uaecptr pt)
+{
+	struct alice_pin_entry *e = src == ALICE_PIN_COPPER ? &alice_pin_q_cop : &alice_pin_q_cpu;
+	const uint64_t cck = alice_pt_cck_now();
+	if (e->valid) {
+		fprintf(stderr, "alice-cosim: pintrace_defer_overflow at cck %llu: %s $%03x while %s $%03x of cck %llu is pending "
+			"(plan 2f-2 D3: one deferred write per CCK); trace refused\n", (unsigned long long)cck,
+			alice_pin_src_name[src], addr & 0x1fe, alice_pin_src_name[e->src], e->addr & 0x1fe,
+			(unsigned long long)e->cck);
+		alice_cosim_error("pintrace_defer_overflow", cck);
+		alice_cosim_finish();
+		fflush(NULL);
+		_exit(2);
+	}
+	e->valid = true;
+	e->src = src;
+	e->addr = addr;
+	e->value = value;
+	e->noget = noget;
+	e->pt = pt;
+	e->cck = cck;
+	alice_pin_count[src]++;
+	return true;
+}
+
+/* custom_wput_1(), a CPU write (not the copper, not a replay): true = queued */
+static bool alice_pin_defer_cpu(uae_u16 addr, uae_u16 value, int noget)
+{
+	if (!alice_cosim_on || !alice_pin_cpu || !alice_pin_reg[(addr & 0x1fe) >> 1]) {
+		return false;
+	}
+	return alice_pin_push(ALICE_PIN_CPU, addr, value, noget, 0);
+}
+
+/* custom_wput_copper(): true = queued (the caller skips both halves of the write) */
+static bool alice_pin_defer_copper(uaecptr pt, uaecptr addr, uae_u32 value)
+{
+	if (!alice_pin_on || !alice_cosim_on || !alice_pin_copper || !alice_pin_reg[(addr & 0x1fe) >> 1]) {
+		return false;
+	}
+	return alice_pin_push(ALICE_PIN_COPPER, (uae_u16)addr, (uae_u16)value, 0, pt);
+}
+
+/* custom_wget_1(), a CPU read of COPJMP1/2: true = queued (the caller skips COPJMP() and alice_cosim_copjmp_read()) */
+static bool alice_pin_defer_copjmp_read(uae_u16 addr)
+{
+	if (!alice_pin_on || !alice_cosim_on || !alice_pin_cpu) {
+		return false;
+	}
+	return alice_pin_push(ALICE_PIN_COPJMP, addr, 0, 0, 0);
+}
+
+static void alice_pin_logline(const struct alice_pin_entry *e)
+{
+	if (alice_pin_log && alice_pt) {
+		fprintf(stderr, "alice-pintrace: defer cck %llu %s $%03x $%04x\n", (unsigned long long)e->cck,
+			alice_pin_src_name[e->src], e->addr & 0x1fe, e->value);
+	}
+}
+
+/* alice_cosim_cck_end(), last: the CPU write (or COPJMP read strobe) of this CCK */
+static void alice_pin_apply_cpu(void)
+{
+	if (!alice_pin_q_cpu.valid) {
+		return;
+	}
+	const struct alice_pin_entry e = alice_pin_q_cpu;
+	alice_pin_q_cpu.valid = false;
+	alice_pin_logline(&e);
+	if (e.src == ALICE_PIN_CPU) {
+		custom_wput_1(e.addr, e.value, e.noget | ALICE_PIN_NODEFER);
+	} else {
+		COPJMP((e.addr & 0x1fe) == 0x088 ? 1 : 2, false);
+		alice_cosim_copjmp_read(e.addr);
+	}
+}
+
+/* alice_cosim_cck_entry(), first: the copper MOVE of the previous CCK (the rest of custom_wput_copper()) */
+static void alice_pin_apply_copper(void)
+{
+	if (!alice_pin_q_cop.valid) {
+		return;
+	}
+	const struct alice_pin_entry e = alice_pin_q_cop;
+	alice_pin_q_cop.valid = false;
+	alice_pin_logline(&e);
+	const int reg = e.addr & 0x1fe;
+	const int c = get_reg_chip(reg);
+	copper_access = 1;
+	if (c & 1) {
+		custom_wput_1(e.addr, e.value, 1 | 0x8000 | ALICE_PIN_NODEFER);
+	}
+	if (c & 2) {
+		if (aga_mode) {
+			custom_wput_dma64(reg, e.pt, e.value, c);
+		} else {
+			write_drga(reg, e.pt, e.value);
+		}
+	}
+	copper_access = 0;
 }
 
 static void alice_cosim_summary(void);
@@ -8097,6 +8289,7 @@ static void alice_pt_reset(bool hardreset, int where)
 	if (!alice_pt_on) {
 		return;
 	}
+	alice_pin_drop();	/* D3: a reset drops the deferred writes */
 	if (!alice_pt_used) {
 		if (!hardreset) {
 			return;
@@ -8105,7 +8298,8 @@ static void alice_pt_reset(bool hardreset, int where)
 		memset(&h, 0, sizeof h);
 		h.version = PT_VERSION;
 		h.std = currprefs.ntscmode ? 1 : 0;
-		h.timing = 0;	/* the MV_NEXT = 0 build (ALICE_PINTRACE_ALLOW_MV0); Task 4's pin build writes 1 */
+		h.timing = alice_pin_cpu && alice_pin_copper ? 1 : 0;	/* pin timing (D3): only the pin-timing build traces
+		   (build_flags, alice_cosim_init() -7); 0 only for a diagnosis run with a half not deferred (ALICE_PINTRACE_DEFER) */
 		h.source = 0;
 		h.chip_words = ALICE_PT_WORDS;
 		const char *rom = strrchr(currprefs.romfile, '/');
@@ -8269,8 +8463,19 @@ static void alice_cosim_init_env(void)
 		ledger = ALICE_COSIM_DIR "/sim/divergences.yaml";
 	}
 	const char *report = getenv("ALICE_COSIM_REPORT");
-	const alice_abi abi = ALICE_COSIM_ABI_CURRENT;
+	/* ABI 14 (plan 2f-2 D3): build_flags bit 0 (COP_MV_NEXT) = ALICE_PINTRACE set. The pin-timing library (build-cosim-pin)
+	   refuses an ordinary run, the MV_NEXT = 0 library (build-cosim) a trace run: init -7 */
+	alice_abi abi = ALICE_COSIM_ABI_CURRENT;
+	abi.build_flags = pintrace ? ALICE_COSIM_BUILD_COP_MV_NEXT : 0u;
 	int rc = alice_cosim_init(modes, ledger, report ? report : "", &abi);
+	if (rc == -7) {
+		fprintf(stderr, pintrace ?
+			"alice-cosim: ALICE_PINTRACE needs the pin-timing build (plan 2f-2 D3: build-cosim-pin); init -7 (ALICE_COSIM=%s)\n" :
+			"alice-cosim: the pin-timing build (build-cosim-pin) runs only with ALICE_PINTRACE; init -7 (ALICE_COSIM=%s)\n",
+			modes);
+		fflush(NULL);
+		_exit(2);
+	}
 	if (rc < 0) {
 		fprintf(stderr, "alice-cosim: init failed (%d) for ALICE_COSIM=%s\n", rc, modes);
 		fflush(NULL);
@@ -8337,17 +8542,15 @@ static void alice_cosim_init_env(void)
 		for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
 			shadow = shadow && alice_cosim_modes[b] == ALICE_SHADOW;
 		}
-		const char *mv0 = getenv("ALICE_PINTRACE_ALLOW_MV0");
-		const char *why = !shadow ? "needs every block in shadow" :
-			!(mv0 && !strcmp(mv0, "1")) ? "needs the pin-timing build (plan 2f-2 D3); this is the MV_NEXT = 0 build" : NULL;
-		if (why) {
-			fprintf(stderr, "alice-cosim: ALICE_PINTRACE %s (ALICE_COSIM=%s)\n", why, modes);
+		if (!shadow) {
+			fprintf(stderr, "alice-cosim: ALICE_PINTRACE needs every block in shadow (ALICE_COSIM=%s)\n", modes);
 			alice_cosim_finish();
 			fflush(NULL);
 			_exit(2);
 		}
 		alice_pt_on = true;
 		alice_pt_path = pintrace;
+		alice_pin_init();	/* D3: pin timing */
 	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
@@ -8399,6 +8602,8 @@ static void alice_cosim_cck_entry(void)
 	if (custom_fastmode > 0 || !alice_cosim_ce()) {
 		alice_cosim_refuse();
 	}
+	/* plan 2f-2 D3: the copper MOVE of the previous CCK, after this CCK's CPU access and before anything of this CCK */
+	alice_pin_apply_copper();
 	alice_cosim_cck_index = (uint64_t)currcycle_cck;
 	alice_cosim_in_cck = true;
 	alice_cosim_shifted = false;
@@ -8440,6 +8645,7 @@ static void alice_cosim_cck_end(void)
 		alice_cosim_skip_step = false;
 		alice_cosim_spr_decide();	/* stock order: the decision still runs (D3) */
 		alice_pt_cck_end();
+		alice_pin_apply_cpu();	/* plan 2f-2 D3 */
 		return;
 	}
 	alice_cck_state hdl, w;
@@ -8492,8 +8698,9 @@ static void alice_cosim_cck_end(void)
 	}
 	/* plan 2d-3 D3: WinUAE's sprite decision of this CCK, after the compare and the drive loads */
 	alice_cosim_spr_decide();
-	/* plan 2f-2 D2: this CCK's trace records (Task 4 applies its deferred writes after them) */
+	/* plan 2f-2 D2: this CCK's trace records, then (D3) the CPU write deferred to the end of this CCK */
 	alice_pt_cck_end();
+	alice_pin_apply_cpu();
 }
 #endif
 
@@ -9134,12 +9341,24 @@ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool i
 		v = HHPOSR();
 		break;
 
-	case 0x088: COPJMP(1, false);
+	case 0x088:
+#ifdef ALICE_COSIM
+		if (alice_pin_defer_copjmp_read(0x088)) {
+			break;	/* plan 2f-2 D3: the strobe acts at the end of the next do_cck() */
+		}
+#endif
+		COPJMP(1, false);
 #ifdef ALICE_COSIM
 		alice_cosim_copjmp_read(0x088);
 #endif
 		break;
-	case 0x08a: COPJMP(2, false);
+	case 0x08a:
+#ifdef ALICE_COSIM
+		if (alice_pin_defer_copjmp_read(0x08a)) {
+			break;	/* plan 2f-2 D3: the strobe acts at the end of the next do_cck() */
+		}
+#endif
+		COPJMP(2, false);
 #ifdef ALICE_COSIM
 		alice_cosim_copjmp_read(0x08a);
 #endif
@@ -9610,10 +9829,25 @@ static int custom_wput_agnus(int addr, uae_u32 value, int noget)
 
 static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 {
+#ifdef ALICE_COSIM
+	/* plan 2f-2 D3: ALICE_PIN_NODEFER marks an apply's replay of a deferred write (alice_pin_apply_cpu/_copper()) */
+	const bool alice_pin_nodefer = (noget & ALICE_PIN_NODEFER) != 0;
+	noget &= ~ALICE_PIN_NODEFER;
+#endif
 	int hpos = agnus_hpos;
 	uaecptr oaddr = addr;
 	addr &= 0x1FE;
 	value &= 0xffff;
+#ifdef ALICE_COSIM
+	if (alice_pin_on && !alice_pin_nodefer && !copper_access) {
+		if (alice_pt_cpu_live) {
+			alice_pt_reg_capture((uae_u16)value);	/* plan 2f-2 D2: PT_CPU register write data, at the CPU cycle */
+		}
+		if (alice_pin_defer_cpu((uae_u16)addr, (uae_u16)value, noget)) {
+			return 0;	/* an Alice register: acts at the end of the next do_cck() (pin timing, D3) */
+		}
+	}
+#endif
 	custom_storage[addr >> 1].value = (uae_u16)value;
 	custom_storage[addr >> 1].pc = copper_access ? cop_state.ip | 1 : M68K_GETPC;
 #ifdef ALICE_COSIM

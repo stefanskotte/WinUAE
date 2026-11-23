@@ -1871,10 +1871,16 @@ target_sources(winuae_core PRIVATE ${WINUAE_CORE_SOURCES})
 # (<dir>/cosim/build/libalice_cosim.a, built by `make cosim-lib` there). Empty (default) = stock
 # WinUAE. The hook lives in custom.cpp under ALICE_COSIM; see the comment above custom_reset().
 set(WINUAE_UNIX_ALICE_COSIM_DIR "" CACHE PATH "ralice-hdl repo root; enables the Alice co-simulation hook")
+# The library to link (default <dir>/cosim/build/libalice_cosim.a). ralice-hdl plan 2f-2 R2f2-10: build-cosim-pin links
+# the pin-timing library <dir>/cosim/build-pin/libalice_cosim.a (make winuae-cosim-pin there).
+set(WINUAE_UNIX_ALICE_COSIM_LIB "" CACHE FILEPATH "libalice_cosim.a to link (empty: <dir>/cosim/build/libalice_cosim.a)")
 if(WINUAE_UNIX_ALICE_COSIM_DIR)
     set(WINUAE_ALICE_COSIM_LIB "${WINUAE_UNIX_ALICE_COSIM_DIR}/cosim/build/libalice_cosim.a")
+    if(WINUAE_UNIX_ALICE_COSIM_LIB)
+        set(WINUAE_ALICE_COSIM_LIB "${WINUAE_UNIX_ALICE_COSIM_LIB}")
+    endif()
     if(NOT EXISTS "${WINUAE_ALICE_COSIM_LIB}")
-        message(FATAL_ERROR "${WINUAE_ALICE_COSIM_LIB} missing: run make cosim-lib in ${WINUAE_UNIX_ALICE_COSIM_DIR}")
+        message(FATAL_ERROR "${WINUAE_ALICE_COSIM_LIB} missing: run make cosim-lib (or cosim-lib-pin) in ${WINUAE_UNIX_ALICE_COSIM_DIR}")
     endif()
     find_library(WINUAE_ALICE_YAML_CPP yaml-cpp HINTS /opt/homebrew/lib REQUIRED)
     find_library(WINUAE_ALICE_LZ4 lz4 HINTS /opt/homebrew/lib REQUIRED)
@@ -1888,7 +1894,7 @@ if(WINUAE_UNIX_ALICE_COSIM_DIR)
         IMPORTED_LOCATION "${WINUAE_ALICE_COSIM_LIB}"
         INTERFACE_LINK_LIBRARIES "${WINUAE_ALICE_YAML_CPP};${WINUAE_ALICE_LZ4}")
     list(APPEND WINUAE_UNIX_EXTRA_LIBRARIES winuae_alice_cosim)
-    message(STATUS "Alice co-simulation: ${WINUAE_UNIX_ALICE_COSIM_DIR}")
+    message(STATUS "Alice co-simulation: ${WINUAE_UNIX_ALICE_COSIM_DIR} (${WINUAE_ALICE_COSIM_LIB})")
 endif()
 
 if(WINUAE_UNIX_BUILD_EXECUTABLE)

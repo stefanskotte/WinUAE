@@ -64,3 +64,4 @@ packages.config
 *.zip
 build/
 build-cosim/
+build-cosim-pin/
