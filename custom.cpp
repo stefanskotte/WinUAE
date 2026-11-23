@@ -7949,6 +7949,9 @@ static void alice_pt_cpu_begin(void)
 }
 
 /* wait_cpu_cycle_*(): after the access. mode as theirs; v the value read or written */
+/* newcpu.cpp: 1 / 2 while the first / second word cycle of a misaligned CHIP32 longword runs (Task 6 fix round 1) */
+int alice_pt_split;
+
 static void alice_pt_cpu(uaecptr addr, int mode, bool write, uae_u32 v)
 {
 	alice_pt_cpu_live = false;
@@ -7995,6 +7998,8 @@ static void alice_pt_cpu(uaecptr addr, int mode, bool write, uae_u32 v)
 		r.u.cpu.data = size == 4 ? v : size == 2 ? (v & 0xffff) : (v & 0xff);
 	}
 	r.u.cpu.lanes = (uint8_t)(size == 4 ? 0xf : size == 2 ? (0x3 << (a & 2)) : (1 << (a & 3)));
+	if (alice_pt_split == 1 || alice_pt_split == 2)
+		r.u.cpu.lanes |= (uint8_t)(alice_pt_split == 1 ? PT_CPU_SPLIT1 : PT_CPU_SPLIT2);
 	alice_pt_put(&r);
 	if (!alice_pt_first_cpu) {
 		alice_pt_first_cpu = 1;

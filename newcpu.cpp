@@ -8550,6 +8550,16 @@ uae_u32 get_word_020_prefetch (int o)
 	regs.ce020memcycles += get_cycles () - cycs
 #endif
 
+#ifdef ALICE_COSIM
+/* ralice-hdl plan 2f-2 Task 6 fix round 1: the two word cycles of a CPU longword split because it is misaligned
+   (CE_MEMBANK_CHIP32, addr & 3 != 0) are tagged in their PT_CPU records (custom.cpp alice_pt_cpu: lanes bit 4 the
+   first, bit 5 the second) */
+extern int alice_pt_split;
+#define ALICE_PT_SPLIT(n) (alice_pt_split = (n))
+#else
+#define ALICE_PT_SPLIT(n) ((void)0)
+#endif
+
 uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
@@ -8562,8 +8572,11 @@ uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 		break;
 	case CE_MEMBANK_CHIP32:
 		if ((addr & 3) != 0) {
+			ALICE_PT_SPLIT(1);
 			v  = wait_cpu_cycle_read_ce020 (addr + 0, 1) << 16;
+			ALICE_PT_SPLIT(2);
 			v |= wait_cpu_cycle_read_ce020 (addr + 2, 1) <<  0;
+			ALICE_PT_SPLIT(0);
 		} else {
 			v = wait_cpu_cycle_read_ce020 (addr, -1);
 		}
@@ -8598,8 +8611,11 @@ uae_u32 mem_access_delay_longi_read_ce020 (uaecptr addr)
 		break;
 	case CE_MEMBANK_CHIP32:
 		if ((addr & 3) != 0) {
+			ALICE_PT_SPLIT(1);
 			v  = wait_cpu_cycle_read_ce020 (addr + 0, 2) << 16;
+			ALICE_PT_SPLIT(2);
 			v |= wait_cpu_cycle_read_ce020 (addr + 2, 2) <<  0;
+			ALICE_PT_SPLIT(0);
 		} else {
 			v = wait_cpu_cycle_read_ce020 (addr, -2);
 		}
@@ -8768,8 +8784,11 @@ void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
 		break;
 	case CE_MEMBANK_CHIP32:
 		if ((addr & 3) != 0) {
+			ALICE_PT_SPLIT(1);
 			wait_cpu_cycle_write_ce020 (addr + 0, 1, (v >> 16) & 0xffff);
+			ALICE_PT_SPLIT(2);
 			wait_cpu_cycle_write_ce020 (addr + 2, 1, (v >>  0) & 0xffff);
+			ALICE_PT_SPLIT(0);
 		} else {
 			wait_cpu_cycle_write_ce020 (addr + 0, -1, v);
 		}
