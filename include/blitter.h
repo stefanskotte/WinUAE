@@ -69,6 +69,14 @@ void bltdata_cosim_cck_entry(void);
 extern uint64_t blitter_cosim_blits, blitter_cosim_bltd;
 /* ralice-hdl plan 2e-2 Task 5: blit_main and blit_queued as blitter_reset() found them (ALICE_COSIM_TRACE_RESET) */
 extern int blitter_cosim_reset_main, blitter_cosim_reset_queued;
+/* ralice-hdl plan 2f-2 D2: the pin-trace taps (custom.cpp), next to the debugger's DMA record calls (arguments as theirs),
+   in blit_chipmem_agnus_wput() (the D write) and in blitter_interrupt() */
+void alice_pintrace_dma_read(uae_u16 reg, uae_u32 addr, int type, int extra);
+void alice_pintrace_dma_write(uae_u16 reg, uae_u32 v, uae_u32 addr, int type, int extra);
+void alice_pintrace_dma_read_value(uae_u32 v);
+void alice_pintrace_dma_read_value_wide(uae_u64 v, bool quad);
+void alice_pintrace_blit_write(uae_u32 addr, uae_u16 w);
+void alice_pintrace_irq(void);
 #endif
 
 void blitter_loadbdat(uae_u16 v);

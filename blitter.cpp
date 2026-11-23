@@ -294,6 +294,9 @@ void build_blitfilltable(void)
 
 static void record_dma_blit_val(uae_u32 v)
 {
+#ifdef ALICE_COSIM
+	alice_pintrace_dma_read_value(v);	/* ralice-hdl plan 2f-2 D2 */
+#endif
 #ifdef DEBUGGER
 	if (debug_dma && blitter_cycle_exact) {
 		record_dma_read_value(v);
@@ -306,6 +309,16 @@ static void record_dma_blit_val(uae_u32 v)
 
 static void record_dma_blit(uae_u16 reg, uae_u16 v, uae_u32 addr)
 {
+#ifdef ALICE_COSIM
+	/* ralice-hdl plan 2f-2 D2: the debugger's records below, for every blitter access on the cycle-exact path */
+	if (blitter_cycle_exact) {
+		if (reg == 0) {
+			alice_pintrace_dma_write(reg, v, addr, DMARECORD_BLITTER, 3);
+		} else {
+			alice_pintrace_dma_read(reg, addr, DMARECORD_BLITTER, 0);
+		}
+	}
+#endif
 #ifdef DEBUGGER
 	if (debug_dma && blitter_cycle_exact) {
 		if (reg == 0) {
@@ -432,6 +445,7 @@ static void blitter_interrupt(void)
 {
 #ifdef ALICE_COSIM
 	blitter_cosim_irq = true;
+	alice_pintrace_irq();	/* ralice-hdl plan 2f-2 D2: PT_IRQ */
 #endif
 #ifdef DEBUGGER
 	if (debug_dma) {
@@ -495,6 +509,7 @@ static void blit_chipmem_agnus_wput(uaecptr addr, uae_u32 w, uae_u32 typemask)
 		bltdata_cosim_dwr = (addr & 0x1ffffe) | 1;
 		bltdata_cosim_dwr_data = (uint16_t)w;
 		blitter_cosim_bltd++;
+		alice_pintrace_blit_write(addr, (uae_u16)w);	/* ralice-hdl plan 2f-2 D2: the D write's PT_DMA, with the word written */
 #endif
 #ifdef DEBUGGER
 		debug_putpeekdma_chipram(addr, w, typemask, 0x000);

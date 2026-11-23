@@ -6777,6 +6777,13 @@ void m68k_go (int may_quit)
 			m68k_reset2 (cpu_hardreset != 0);
 			if (cpu_hardreset) {
 				memory_clear ();
+#ifdef ALICE_COSIM
+				{
+					/* ralice-hdl plan 2f-2 D2: the pin trace's cold image follows the clear (custom.cpp) */
+					extern void alice_pintrace_memory_cleared(void);
+					alice_pintrace_memory_cleared();
+				}
+#endif
 				write_log (_T("hardreset, memory cleared\n"));
 			}
 #ifdef DEBUGGER

@@ -56,6 +56,15 @@
 #include "logical_hooks.h"
 #ifdef ALICE_COSIM
 #include "alice_cosim.h"
+#include "pintrace.h"
+#include <sys/stat.h>
+#include <zlib.h>
+#endif
+/* ralice-hdl plan 2f-2 D2: a pin-trace tap next to a debugger DMA record call (nothing in the stock build) */
+#ifdef ALICE_COSIM
+#define ALICE_PT(call) call
+#else
+#define ALICE_PT(call)
 #endif
 
 #define VPOSW_DISABLED 0
@@ -741,6 +750,7 @@ static bool alice_cosim_blitter_live_dmacon;	/* plan 2e-1 Task 6: is_blitter_dma
 static struct rgabuf *alice_cosim_blt_rga;	/* plan 2e-1 D11: generate_blitter()'s write_rga() slot of this CCK */
 static uae_u16 alice_cosim_blt_reg;	/* its reg */
 static uae_u16 alice_cosim_blt_req;	/* blitter block req of this CCK (alice_cosim_blitter_req()) */
+static void alice_pt_move(int reg, uae_u32 value);	/* ralice-hdl plan 2f-2 D2: PT_MOVE */
 #endif
 
 struct rgabuf *write_rga(int slot, int type, uae_u16 v, uae_u32 *p)
@@ -4366,6 +4376,7 @@ static void custom_wput_copper(uaecptr pt, uaecptr addr, uae_u32 value, int noge
 #ifdef ALICE_COSIM
 	/* copper block mv: this CCK's MOVE (reg, value) */
 	alice_cosim_cop_mv = 0x80000000u | ((uae_u32)reg << 16) | (value & 0xffff);
+	alice_pt_move(reg, value);
 #endif
 	if (c & 1) {
 		custom_wput_1(addr, value, 1 | 0x8000);
@@ -5467,6 +5478,7 @@ static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 			}
 		} else {
 #ifdef DEBUGGER
+			ALICE_PT(alice_pintrace_dma_read(rga->reg, pt, DMARECORD_DISK, slot));
 			if (debug_dma) {
 				record_dma_read(rga->reg, pt, DMARECORD_DISK, slot);
 			}
@@ -5476,6 +5488,7 @@ static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 #endif
 			dat = chipmem_wget_indirect(pt);
 #ifdef DEBUGGER
+			ALICE_PT(alice_pintrace_dma_read_value(dat));
 			if (debug_dma) {
 				record_dma_read_value(dat);
 			}
@@ -5502,6 +5515,7 @@ static void dmal_emu_disk(struct rgabuf *rga, int slot, bool w, bool fast)
 				dat = DSKDATR(slot);
 			}
 #ifdef DEBUGGER
+			ALICE_PT(alice_pintrace_dma_write(rga->reg, dat, pt, DMARECORD_DISK, slot));
 			if (debug_dma) {
 				record_dma_write(rga->reg, dat, pt, DMARECORD_DISK, slot);
 			}
@@ -5519,6 +5533,7 @@ static void dmal_emu_audio(struct rgabuf *rga, int nr)
 {
 	uaecptr pt = rga->pv;
 #ifdef DEBUGGER
+	ALICE_PT(alice_pintrace_dma_read(0xaa + nr * 16, pt, DMARECORD_AUDIO, nr));
 	if (debug_dma) {
 		record_dma_read(0xaa + nr * 16, pt, DMARECORD_AUDIO, nr);
 	}
@@ -5528,6 +5543,7 @@ static void dmal_emu_audio(struct rgabuf *rga, int nr)
 #endif
 	uae_u16 dat = chipmem_wget_indirect(pt);
 #ifdef DEBUGGER
+	ALICE_PT(alice_pintrace_dma_read_value(dat));
 	if (debug_dma) {
 		record_dma_read_value(dat);
 	}
@@ -6741,6 +6757,8 @@ void custom_cpuchange(void)
  *   ALICE_COSIM_REPORT=path             JSON-lines divergence report (default: none)
  *   ALICE_COSIM_TRACE_RESET=1           at every reset an "alice-trace:" line with WinUAE's blit_main and blit_queued as
  *                                       blitter_reset() found them, in any mode (ralice-hdl plan 2e-2 Task 5)
+ *   ALICE_PINTRACE=path                 the pin trace of the run (ralice-hdl plan 2f-2 D2; every block in shadow; see
+ *                                       "Pin-trace export" below)
  * The blocks are those of the registry in alice_cosim.h (ALICE_COSIM_BLOCKS); each has a
  * hand-written alice_read_<block>() and alice_load_<block>() below, and the hook's block table
  * is generated from the registry.
@@ -7630,20 +7648,521 @@ static const struct alice_cosim_block alice_cosim_blocks[ALICE_BLOCK_COUNT] = { 
 #undef ALICE_HOOK_DIFF_
 #undef ALICE_HOOK_NAME_
 
+/* ---- Pin-trace export (ralice-hdl plan 2f-2 D2, Task 3) ----
+ * ALICE_PINTRACE=<path> writes the pin trace of the run (cosim/pintrace.h, D1) to <path> (a file or a FIFO). It needs
+ * every block in shadow and the pin-timing build (D3); without them the hook refuses (one error line, exit 2). Until the
+ * pin-timing build exists (Task 4) ALICE_PINTRACE_ALLOW_MV0=1 lets the MV_NEXT = 0 build write the trace, with header
+ * timing 0; it changes nothing else.
+ * Trace CCK: currcycle_cck - alice_pt_base, alice_pt_base = currcycle_cck at the power-up hard reset (trace CCK 0 is the
+ * first do_cck() after it). alice_pintrace_next_cck is 0 there and the finished CCK's index + 1 after each do_cck().
+ * Records:
+ *   PT_IMAGE  the cold chip RAM, and the final one before PT_END; chip_words = 1 << 20, Amiga order. WinUAE runs the
+ *             first CCKs of the power-up hard reset (4 at Kickstart PAL) between custom_reset() and memory_clear()
+ *             (newcpu.cpp m68k_go()): the cold image is taken at the clear (alice_pintrace_memory_cleared()) and the
+ *             records of those CCKs are held until then and written after it, at their CCKs. A chip RAM read (other
+ *             than refresh) or a CPU cycle before the clear is an error line (pintrace_access_before_clear). A later
+ *             hard reset's clear is not recorded (the PT_RESET before it marks the trace; the replay refuses it).
+ *   PT_CPU    wait_cpu_cycle_read/write(_ce020) after dma_cycle(), at alice_pintrace_next_cck (the do_cck() that runs the
+ *             free OUT slot dma_cycle() found), for chip RAM (the chipmem bank, $000000-$1FFFFF) and $DFF000-$DFF1FF; other
+ *             addresses are counted (skipped=). size from the mode (-1/-2: 4, 1/2: 2, 0: 1), data the value masked to the
+ *             size; a register write carries the word custom_wput_1() received, a read the word custom_wget2() returned.
+ *             lanes: bit i = the byte at (addr & ~3) + i (bit 0 is D31..D24). A cycle inside do_cck() is an error line
+ *             (pintrace_cpu_in_cck) and no record.
+ *   PT_DMA    one record per record_dma_read/_write site (blitter.cpp record_dma_blit*, custom.cpp), outside debug_dma;
+ *             a read is completed by its value call (record_dma_read_value: words 1, _wide: 2 or 4, data[0] the high
+ *             word) or, without one (refresh), by the next tap or the CCK's end (data 0). The blitter D write is
+ *             completed by blit_chipmem_agnus_wput() with the word written (after the DOFF substitution); a D write
+ *             there without a record_dma_blit (none on the cycle-exact path) gets its own record. The CPU sites
+ *             (DMARECORD_CPU) are PT_CPU, not PT_DMA.
+ *   PT_MOVE   custom_wput_copper(); PT_IRQ blitter_interrupt();
+ *   at the end of do_cck() n, after the step and the compare: PT_INPUTS (dmal = paula_dmal_shifter & 1 after
+ *             generate_dmal(), bls_n = !(nasty_cnt >= 3 at do_cck() entry)) at CCK 0 and on a change; PT_SLOT when
+ *             rga_pipe[OUT] at do_cck() entry has alloc != 0 (alloc as WinUAE holds it, type & 0x7ff, reg & 0x1ff);
+ *             PT_FRAME (crc32 of chip RAM, Amiga byte order, 2 MB) when the hook's frame counter (alice_harness_vsync())
+ *             ticked in this CCK.
+ *   PT_RESET  a reset after the trace started (where 0 between CCKs, 1 in do_cck() before inc_cck(), 2 after).
+ *   PT_END    at the end of the quit frame's do_cck(); the summary then follows with the tail " pintrace=<records>
+ *             bytes=<n>" (n = the file's size, -1 for a FIFO).
+ * A pt_write() error is an error line (pintrace_write) and ends the trace; WinUAE runs on.
+ */
+static bool alice_pt_on;		/* ALICE_PINTRACE accepted */
+static const char *alice_pt_path;
+static pt_writer *alice_pt;		/* open writer */
+static bool alice_pt_used;		/* the trace was opened (summary tail) */
+static bool alice_pt_started;		/* cold PT_IMAGE written */
+static uint64_t alice_pt_base;		/* currcycle_cck at the power-up hard reset */
+static uint64_t alice_pintrace_next_cck;	/* F16: the trace CCK of the next do_cck() */
+static uint64_t alice_pt_last_cck;	/* the highest CCK written */
+static uint64_t alice_pt_records, alice_pt_kind_count[PT_NKINDS];
+static long long alice_pt_bytes = -1;
+static pt_rec alice_pt_pend;		/* PT_DMA opened by a read (or a blitter D write) */
+static bool alice_pt_pend_open;
+static int8_t alice_pt_slot_alloc;	/* rga_pipe[OUT] at do_cck() entry */
+static uint16_t alice_pt_slot_type, alice_pt_slot_reg;
+static int alice_pt_dmal = -1, alice_pt_bls_n = -1;
+static bool alice_pt_frame_tick;	/* alice_harness_vsync() ran in this do_cck() */
+static bool alice_pt_quit;		/* the quit frame: finish at the end of this do_cck() */
+static bool alice_pt_cpu_live;		/* a CPU chip-bus cycle's access is running (register word capture) */
+static bool alice_pt_reg_got;
+static uae_u16 alice_pt_reg_word;
+static uint64_t alice_pt_cpu_skipped;	/* CPU chip-bus cycles outside chip RAM and $DFF000-$DFF1FF */
+static int alice_pt_first_cpu;		/* 1: the first PT_CPU was written, its do_cck() not yet seen */
+static uint64_t alice_pt_first_cpu_cck;
+static uint16_t *alice_pt_img;		/* image buffer (1 << 20 words) */
+/* WinUAE clears chip RAM (memory_clear(), newcpu.cpp m68k_go()) after custom_reset() and after the first CCKs of the
+   power-up hard reset (4 at Kickstart PAL): the records of those CCKs are held until the clear, then written after the
+   cold image (alice_pintrace_memory_cleared()) */
+static bool alice_pt_hold;
+static pt_rec *alice_pt_held;
+static size_t alice_pt_nheld;
+#define ALICE_PT_HOLD_MAX 65536
+
+#define ALICE_PT_WORDS (1u << 20)
+
+static uint64_t alice_pt_cck_now(void)
+{
+	return alice_cosim_in_cck ? alice_cosim_cck_index - alice_pt_base : alice_pintrace_next_cck;
+}
+
+static void alice_pt_put(pt_rec *r)
+{
+	if (!alice_pt) {
+		return;
+	}
+	if (alice_pt_hold) {
+		/* a chip RAM read before the clear would read what the clear overwrites (refresh carries no data) */
+		if ((r->kind == PT_DMA && !r->u.dma.rw && r->u.dma.src != DMARECORD_REFRESH) || r->kind == PT_CPU ||
+			alice_pt_nheld == ALICE_PT_HOLD_MAX) {
+			alice_cosim_error("pintrace_access_before_clear", r->cck);
+		}
+		if (!alice_pt_held) {
+			alice_pt_held = (pt_rec *)calloc(ALICE_PT_HOLD_MAX, sizeof(pt_rec));
+		}
+		if (alice_pt_nheld < ALICE_PT_HOLD_MAX) {
+			alice_pt_held[alice_pt_nheld++] = *r;
+		}
+		return;
+	}
+	if (r->cck > alice_pt_last_cck) {
+		alice_pt_last_cck = r->cck;
+	}
+	const int rc = pt_write(alice_pt, r);
+	if (rc < 0) {
+		fprintf(stderr, "alice-cosim: pintrace write failed (%d) at cck %llu kind %d; trace ended\n", rc,
+			(unsigned long long)r->cck, r->kind);
+		alice_cosim_error("pintrace_write", r->cck);
+		pt_close_write(alice_pt);
+		alice_pt = NULL;
+		return;
+	}
+	alice_pt_records++;
+	alice_pt_kind_count[r->kind]++;
+}
+
+static void alice_pt_rec(pt_rec *r, uint8_t kind, uint64_t cck)
+{
+	memset(r, 0, sizeof *r);
+	r->kind = kind;
+	r->cck = cck;
+}
+
+/* chip RAM in Amiga byte order, chip_words words (zero beyond the allocated size) */
+static uint32_t alice_pt_crc(void)
+{
+	const uae_u32 n = chipmem_bank.allocated_size < 2 * ALICE_PT_WORDS ? chipmem_bank.allocated_size : 2 * ALICE_PT_WORDS;
+	uLong c = crc32(0L, Z_NULL, 0);
+	c = crc32(c, chipmem_bank.baseaddr, n);
+	static const Bytef zero[4096] = { 0 };
+	for (uae_u32 left = 2 * ALICE_PT_WORDS - n; left; ) {
+		const uae_u32 k = left < sizeof zero ? left : (uae_u32)sizeof zero;
+		c = crc32(c, zero, k);
+		left -= k;
+	}
+	return (uint32_t)c;
+}
+
+static void alice_pt_image(uint64_t cck)
+{
+	if (!alice_pt_img) {
+		alice_pt_img = (uint16_t *)calloc(ALICE_PT_WORDS, sizeof(uint16_t));
+	}
+	const uae_u32 n = chipmem_bank.allocated_size / 2 < ALICE_PT_WORDS ? chipmem_bank.allocated_size / 2 : ALICE_PT_WORDS;
+	for (uae_u32 i = 0; i < ALICE_PT_WORDS; i++) {
+		alice_pt_img[i] = i < n ? (uint16_t)((chipmem_bank.baseaddr[2 * i] << 8) | chipmem_bank.baseaddr[2 * i + 1]) : 0;
+	}
+	pt_rec r;
+	alice_pt_rec(&r, PT_IMAGE, cck);
+	r.image = alice_pt_img;
+	alice_pt_put(&r);
+}
+
+/* the cold image, once, at the first do_cck() or CPU chip-bus cycle after the power-up hard reset; while the records
+   are held for the clear, at the clear (or a CPU cycle before it: an error line) */
+static void alice_pt_start(void)
+{
+	if (alice_pt_started || !alice_pt || alice_pt_hold) {
+		return;
+	}
+	alice_pt_started = true;
+	alice_pt_image(0);
+}
+
+static void alice_pt_release(void)
+{
+	alice_pt_hold = false;
+	alice_pt_start();
+	for (size_t i = 0; i < alice_pt_nheld; i++) {
+		alice_pt_put(&alice_pt_held[i]);
+	}
+	alice_pt_nheld = 0;
+	free(alice_pt_held);
+	alice_pt_held = NULL;
+}
+
+/* newcpu.cpp m68k_go(): memory_clear() of a hard reset ran */
+void alice_pintrace_memory_cleared(void)
+{
+	if (alice_pt && alice_pt_hold) {
+		fprintf(stderr, "alice-pintrace: chip RAM cleared at trace cck %llu; cold image taken\n",
+			(unsigned long long)alice_pintrace_next_cck);
+		alice_pt_release();
+	}
+}
+
+static void alice_pt_flush(void)
+{
+	if (alice_pt_pend_open) {
+		alice_pt_pend_open = false;
+		alice_pt_put(&alice_pt_pend);
+	}
+}
+
+static void alice_pt_dma_open(uae_u16 reg, uae_u32 addr, int type, bool write, uae_u16 v)
+{
+	alice_pt_flush();
+	if (!alice_cosim_in_cck) {
+		alice_cosim_error("pintrace_dma_outside_cck", alice_pintrace_next_cck);
+	}
+	alice_pt_rec(&alice_pt_pend, PT_DMA, alice_pt_cck_now());
+	alice_pt_pend.u.dma.src = (uint8_t)type;
+	alice_pt_pend.u.dma.reg = reg & 0x1ff;
+	alice_pt_pend.u.dma.rw = write ? 1 : 0;
+	alice_pt_pend.u.dma.words = 1;
+	alice_pt_pend.u.dma.addr = addr & 0xffffff;
+	alice_pt_pend.u.dma.data[0] = v;
+	alice_pt_pend_open = true;
+}
+
+/* the taps next to the debugger's DMA record calls (arguments as theirs) */
+void alice_pintrace_dma_read(uae_u16 reg, uae_u32 addr, int type, int extra)
+{
+	(void)extra;
+	if (alice_pt) {
+		alice_pt_dma_open(reg, addr, type, false, 0);
+	}
+}
+
+void alice_pintrace_dma_write(uae_u16 reg, uae_u32 v, uae_u32 addr, int type, int extra)
+{
+	(void)extra;
+	if (!alice_pt) {
+		return;
+	}
+	alice_pt_dma_open(reg, addr, type, true, (uae_u16)v);
+	/* the blitter's D write is completed by blit_chipmem_agnus_wput() with the word it writes */
+	if (type != DMARECORD_BLITTER) {
+		alice_pt_flush();
+	}
+}
+
+void alice_pintrace_dma_read_value(uae_u32 v)
+{
+	if (alice_pt && alice_pt_pend_open && !alice_pt_pend.u.dma.rw) {
+		alice_pt_pend.u.dma.words = 1;
+		alice_pt_pend.u.dma.data[0] = (uint16_t)v;
+		alice_pt_flush();
+	}
+}
+
+void alice_pintrace_dma_read_value_wide(uae_u64 v, bool quad)
+{
+	if (alice_pt && alice_pt_pend_open && !alice_pt_pend.u.dma.rw) {
+		const int n = quad ? 4 : 2;
+		alice_pt_pend.u.dma.words = (uint8_t)n;
+		for (int i = 0; i < n; i++) {
+			alice_pt_pend.u.dma.data[i] = (uint16_t)(v >> (16 * (n - 1 - i)));
+		}
+		alice_pt_flush();
+	}
+}
+
+/* blit_chipmem_agnus_wput(): the blitter's D write as it happens */
+void alice_pintrace_blit_write(uae_u32 addr, uae_u16 w)
+{
+	if (!alice_pt) {
+		return;
+	}
+	if (!(alice_pt_pend_open && alice_pt_pend.u.dma.rw && alice_pt_pend.u.dma.src == DMARECORD_BLITTER &&
+		alice_pt_pend.u.dma.addr == (addr & 0xffffff))) {
+		alice_pt_dma_open(0, addr, DMARECORD_BLITTER, true, w);
+	}
+	alice_pt_pend.u.dma.data[0] = w;
+	alice_pt_flush();
+}
+
+/* blitter_interrupt() */
+void alice_pintrace_irq(void)
+{
+	if (alice_pt) {
+		pt_rec r;
+		alice_pt_rec(&r, PT_IRQ, alice_pt_cck_now());
+		alice_pt_put(&r);
+	}
+}
+
+/* custom_wput_copper(): a copper MOVE (any destination) */
+static void alice_pt_move(int reg, uae_u32 value)
+{
+	if (alice_pt) {
+		pt_rec r;
+		alice_pt_rec(&r, PT_MOVE, alice_pt_cck_now());
+		r.u.move.reg = (uint16_t)(reg & 0x1ff);
+		r.u.move.data = (uint16_t)value;
+		alice_pt_put(&r);
+	}
+}
+
+/* wait_cpu_cycle_*(): after dma_cycle(), before the access */
+static void alice_pt_cpu_begin(void)
+{
+	alice_pt_cpu_live = true;
+	alice_pt_reg_got = false;
+}
+
+/* wait_cpu_cycle_*(): after the access. mode as theirs; v the value read or written */
+static void alice_pt_cpu(uaecptr addr, int mode, bool write, uae_u32 v)
+{
+	alice_pt_cpu_live = false;
+	if (!alice_pt) {
+		return;
+	}
+	const uae_u32 a = addr & 0xffffff;
+	uint8_t space;
+	if (a < 0x200000 && &get_mem_bank(a) == &chipmem_bank) {
+		space = 0;
+	} else if ((a & 0xfffe00) == 0xdff000) {
+		space = 1;
+	} else {
+		alice_pt_cpu_skipped++;
+		return;
+	}
+	if (alice_cosim_in_cck) {
+		alice_cosim_error("pintrace_cpu_in_cck", alice_cosim_cck_index - alice_pt_base);
+		return;
+	}
+	int size;
+	switch (mode) {
+	case -1: case -2: size = 4; break;
+	case 1: case 2: size = 2; break;
+	case 0: size = 1; break;
+	default:
+		alice_cosim_error("pintrace_cpu_mode", alice_pintrace_next_cck);
+		return;
+	}
+	if (alice_pt_hold) {
+		alice_cosim_error("pintrace_access_before_clear", alice_pintrace_next_cck);
+		alice_pt_release();
+	}
+	alice_pt_start();
+	pt_rec r;
+	alice_pt_rec(&r, PT_CPU, alice_pintrace_next_cck);
+	r.u.cpu.space = space;
+	r.u.cpu.rw = write ? 1 : 0;
+	r.u.cpu.size = (uint8_t)size;
+	r.u.cpu.addr = a;
+	if (space == 1 && alice_pt_reg_got) {
+		r.u.cpu.data = alice_pt_reg_word;
+	} else {
+		r.u.cpu.data = size == 4 ? v : size == 2 ? (v & 0xffff) : (v & 0xff);
+	}
+	r.u.cpu.lanes = (uint8_t)(size == 4 ? 0xf : size == 2 ? (0x3 << (a & 2)) : (1 << (a & 3)));
+	alice_pt_put(&r);
+	if (!alice_pt_first_cpu) {
+		alice_pt_first_cpu = 1;
+		alice_pt_first_cpu_cck = r.cck;
+	}
+}
+
+/* custom_wput_1() (not the copper) and custom_wget2(): the register word of the running CPU cycle */
+static void alice_pt_reg_capture(uae_u16 w)
+{
+	if (alice_pt_cpu_live && !alice_pt_reg_got) {
+		alice_pt_reg_word = w;
+		alice_pt_reg_got = true;
+	}
+}
+
+/* alice_cosim_cck_entry(): the cold image, the executing OUT slot */
+static void alice_pt_cck_entry(void)
+{
+	alice_pt_start();
+	const struct rgabuf *r = read_rga_out();
+	alice_pt_slot_alloc = (int8_t)r->alloc;
+	alice_pt_slot_type = (uint16_t)(r->type & 0x7ff);
+	alice_pt_slot_reg = (uint16_t)(r->reg & 0x1ff);
+	alice_pt_frame_tick = false;
+	if (alice_pt_first_cpu == 1) {
+		alice_pt_first_cpu = 2;
+		fprintf(stderr, "alice-pintrace: first cpu cycle at cck %llu, next do_cck %llu\n",
+			(unsigned long long)alice_pt_first_cpu_cck, (unsigned long long)(alice_cosim_cck_index - alice_pt_base));
+	}
+}
+
+static void alice_pt_finish(void)
+{
+	if (!alice_pt) {
+		return;
+	}
+	alice_pt_flush();
+	if (alice_pt_hold) {
+		alice_pt_release();
+	}
+	const uint64_t c = alice_pt_last_cck;
+	alice_pt_image(c);
+	pt_rec r;
+	alice_pt_rec(&r, PT_END, c);
+	r.u.end.crc32 = alice_pt_crc();
+	alice_pt_put(&r);
+	if (alice_pt) {
+		if (pt_close_write(alice_pt) < 0) {
+			alice_cosim_error("pintrace_write", c);
+		}
+		alice_pt = NULL;
+	}
+	struct stat st;
+	alice_pt_bytes = stat(alice_pt_path, &st) == 0 && S_ISREG(st.st_mode) ? (long long)st.st_size : -1;
+	fprintf(stderr, "alice-pintrace: records image=%llu inputs=%llu slot=%llu cpu=%llu dma=%llu move=%llu irq=%llu frame=%llu "
+		"reset=%llu end=%llu skipped=%llu\n",
+		(unsigned long long)alice_pt_kind_count[PT_IMAGE], (unsigned long long)alice_pt_kind_count[PT_INPUTS],
+		(unsigned long long)alice_pt_kind_count[PT_SLOT], (unsigned long long)alice_pt_kind_count[PT_CPU],
+		(unsigned long long)alice_pt_kind_count[PT_DMA], (unsigned long long)alice_pt_kind_count[PT_MOVE],
+		(unsigned long long)alice_pt_kind_count[PT_IRQ], (unsigned long long)alice_pt_kind_count[PT_FRAME],
+		(unsigned long long)alice_pt_kind_count[PT_RESET], (unsigned long long)alice_pt_kind_count[PT_END],
+		(unsigned long long)alice_pt_cpu_skipped);
+}
+
+static void alice_cosim_summary(void);
+/* alice_cosim_cck_end(), after the step and the compare: the CCK records; at the quit frame the end of the trace */
+static void alice_pt_cck_end(void)
+{
+	if (!alice_pt) {
+		return;
+	}
+	alice_pt_flush();
+	const uint64_t cck = alice_cosim_cck_index - alice_pt_base;
+	pt_rec r;
+	const int dmal = (paula_dmal_shifter & 1) ? 1 : 0;
+	const int bls_n = alice_cosim_in.bls ? 0 : 1;
+	if (dmal != alice_pt_dmal || bls_n != alice_pt_bls_n) {
+		alice_pt_dmal = dmal;
+		alice_pt_bls_n = bls_n;
+		alice_pt_rec(&r, PT_INPUTS, cck);
+		r.u.inputs.dmal = (uint8_t)dmal;
+		r.u.inputs.bls_n = (uint8_t)bls_n;
+		alice_pt_put(&r);
+	}
+	if (alice_pt_slot_alloc != 0) {
+		alice_pt_rec(&r, PT_SLOT, cck);
+		r.u.slot.alloc = alice_pt_slot_alloc;
+		r.u.slot.type = alice_pt_slot_type;
+		r.u.slot.reg = alice_pt_slot_reg;
+		alice_pt_put(&r);
+	}
+	if (alice_pt_frame_tick) {
+		alice_pt_frame_tick = false;
+		alice_pt_rec(&r, PT_FRAME, cck);
+		r.u.frame.crc32 = alice_pt_crc();
+		alice_pt_put(&r);
+	}
+	alice_pintrace_next_cck = cck + 1;
+	if (alice_pt_quit) {
+		alice_pt_finish();
+		alice_cosim_summary();
+	}
+}
+
+/* alice_hook_reset(): the power-up hard reset opens the trace; a later reset is a PT_RESET */
+static void alice_pt_reset(bool hardreset, int where)
+{
+	if (!alice_pt_on) {
+		return;
+	}
+	if (!alice_pt_used) {
+		if (!hardreset) {
+			return;
+		}
+		pt_header h;
+		memset(&h, 0, sizeof h);
+		h.version = PT_VERSION;
+		h.std = currprefs.ntscmode ? 1 : 0;
+		h.timing = 0;	/* the MV_NEXT = 0 build (ALICE_PINTRACE_ALLOW_MV0); Task 4's pin build writes 1 */
+		h.source = 0;
+		h.chip_words = ALICE_PT_WORDS;
+		const char *rom = strrchr(currprefs.romfile, '/');
+		snprintf(h.config, sizeof h.config, "winuae alice-cosim; rom=%s; frames=%d; cpu=%d; chipmem=%u; ALICE_COSIM=%s",
+			rom ? rom + 1 : currprefs.romfile, alice_harness_frames_limit, currprefs.cpu_model,
+			(unsigned)chipmem_bank.allocated_size, getenv("ALICE_COSIM") ? getenv("ALICE_COSIM") : "");
+		alice_pt = pt_open_write(alice_pt_path, &h);
+		if (!alice_pt) {
+			fprintf(stderr, "alice-cosim: cannot open ALICE_PINTRACE=%s\n", alice_pt_path);
+			alice_cosim_finish();
+			fflush(NULL);
+			_exit(2);
+		}
+		alice_pt_used = true;
+		alice_pt_hold = true;
+		alice_pt_base = (uint64_t)currcycle_cck;
+		alice_pintrace_next_cck = 0;
+		fprintf(stderr, "alice-pintrace: %s (trace cck 0 = cck %llu)\n", alice_pt_path, (unsigned long long)alice_pt_base);
+		return;
+	}
+	if (!alice_pt_started) {
+		/* another hard reset before the first CCK: trace CCK 0 moves with it */
+		if (hardreset) {
+			alice_pt_base = (uint64_t)currcycle_cck;
+		}
+		return;
+	}
+	if (alice_pt) {
+		alice_pt_flush();
+		pt_rec r;
+		alice_pt_rec(&r, PT_RESET, alice_pt_cck_now());
+		r.u.reset.where = (uint8_t)where;
+		alice_pt_put(&r);
+	}
+}
+
 static void alice_cosim_summary(void)
 {
 	if (!alice_cosim_on) {
 		return;
 	}
+	/* plan 2f-2 D2: a trace still open (no quit frame: exit, refusal) ends here, before the summary line */
+	alice_pt_finish();
 	alice_cosim_on = false;
 	/* plan 2d-3 Task 7 (Task 5 review M3): no further deferral once the compare stops; a decision handle_dmal() already
 	   deferred in the running do_cck() still runs at its end (do_cck(), alice_cosim_spr_decide()) */
 	alice_cosim_spr_defer = false;
 	/* plan 2e-2 D-C4 (R2e2-12): the blit evidence tail, WinUAE's own counts, so it holds in every mode */
-	fprintf(stderr, "alice-cosim: divergences=%llu errors=%llu reads=%llu blits=%llu bltslots=%llu bltd=%llu\n",
+	fprintf(stderr, "alice-cosim: divergences=%llu errors=%llu reads=%llu blits=%llu bltslots=%llu bltd=%llu",
 		(unsigned long long)alice_cosim_divergences(), (unsigned long long)alice_cosim_errors(),
 		(unsigned long long)alice_cosim_read_checks(), (unsigned long long)blitter_cosim_blits,
 		(unsigned long long)alice_cosim_blt_slots, (unsigned long long)blitter_cosim_bltd);
+	/* plan 2f-2 D2: the pin-trace tail */
+	if (alice_pt_used) {
+		fprintf(stderr, " pintrace=%llu bytes=%lld", (unsigned long long)alice_pt_records, alice_pt_bytes);
+	}
+	fprintf(stderr, "\n");
 	alice_cosim_finish();
 }
 
@@ -7732,7 +8251,17 @@ static bool alice_cosim_parse_fault(const char *f)
 static void alice_cosim_init_env(void)
 {
 	const char *modes = getenv("ALICE_COSIM");
+	/* plan 2f-2 D2: ALICE_PINTRACE needs the compare running with every block in shadow */
+	const char *pintrace = getenv("ALICE_PINTRACE");
+	if (pintrace && !*pintrace) {
+		pintrace = NULL;
+	}
 	if (!modes || !*modes) {
+		if (pintrace) {
+			fprintf(stderr, "alice-cosim: ALICE_PINTRACE needs ALICE_COSIM with every block in shadow (ALICE_COSIM unset)\n");
+			fflush(NULL);
+			_exit(2);
+		}
 		return;
 	}
 	const char *ledger = getenv("ALICE_COSIM_LEDGER");
@@ -7753,6 +8282,12 @@ static void alice_cosim_init_env(void)
 		any = any || alice_cosim_modes[b] != ALICE_OFF;
 	}
 	if (!any) {
+		if (pintrace) {
+			fprintf(stderr, "alice-cosim: ALICE_PINTRACE needs every block in shadow (ALICE_COSIM=%s)\n", modes);
+			alice_cosim_finish();
+			fflush(NULL);
+			_exit(2);
+		}
 		alice_cosim_finish();
 		return;
 	}
@@ -7796,6 +8331,23 @@ static void alice_cosim_init_env(void)
 		alice_cosim_finish();
 		fflush(NULL);
 		_exit(2);
+	}
+	if (pintrace) {
+		bool shadow = true;
+		for (int b = 0; b < ALICE_BLOCK_COUNT; b++) {
+			shadow = shadow && alice_cosim_modes[b] == ALICE_SHADOW;
+		}
+		const char *mv0 = getenv("ALICE_PINTRACE_ALLOW_MV0");
+		const char *why = !shadow ? "needs every block in shadow" :
+			!(mv0 && !strcmp(mv0, "1")) ? "needs the pin-timing build (plan 2f-2 D3); this is the MV_NEXT = 0 build" : NULL;
+		if (why) {
+			fprintf(stderr, "alice-cosim: ALICE_PINTRACE %s (ALICE_COSIM=%s)\n", why, modes);
+			alice_cosim_finish();
+			fflush(NULL);
+			_exit(2);
+		}
+		alice_pt_on = true;
+		alice_pt_path = pintrace;
 	}
 	const char *f = getenv("ALICE_COSIM_FAULT");
 	if (f && *f && !alice_cosim_parse_fault(f)) {
@@ -7874,6 +8426,9 @@ static void alice_cosim_cck_entry(void)
 	alice_cosim_blt_rga = NULL;
 	alice_cosim_blt_req = 0;
 	bltdata_cosim_cck_entry();	/* plan 2e-2 D9: this CCK's D write (bltdata dwr/dwr_data) */
+	if (alice_pt) {
+		alice_pt_cck_entry();	/* plan 2f-2 D2 */
+	}
 }
 
 /* do_cck() end (after generate_dmal()): step the model through this CCK, compare WinUAE's result
@@ -7884,6 +8439,7 @@ static void alice_cosim_cck_end(void)
 	if (alice_cosim_skip_step) {
 		alice_cosim_skip_step = false;
 		alice_cosim_spr_decide();	/* stock order: the decision still runs (D3) */
+		alice_pt_cck_end();
 		return;
 	}
 	alice_cck_state hdl, w;
@@ -7936,6 +8492,8 @@ static void alice_cosim_cck_end(void)
 	}
 	/* plan 2d-3 D3: WinUAE's sprite decision of this CCK, after the compare and the drive loads */
 	alice_cosim_spr_decide();
+	/* plan 2f-2 D2: this CCK's trace records (Task 4 applies its deferred writes after them) */
+	alice_pt_cck_end();
 }
 #endif
 
@@ -7991,6 +8549,7 @@ static void alice_hook_reset(bool hardreset)
 			alice_cosim_reset_in_cck = true;
 		}
 		fprintf(stderr, "alice-cosim: %s reset at vpos %d (%s)\n", hardreset ? "hard" : "soft", vpos, where);
+		alice_pt_reset(hardreset, !alice_cosim_in_cck ? 0 : alice_cosim_skip_step ? 2 : 1);
 		alice_cosim_spr_req = 0;	/* the model's spr.req (req_ev) is cleared by its reset */
 		if (hardreset) {
 			alice_cosim_reset_hard(currprefs.ntscmode ? 0 : 1);
@@ -8004,6 +8563,9 @@ static void alice_hook_reset(bool hardreset)
 /* once per frame, next to logical_vsync() */
 static void alice_harness_vsync(void)
 {
+#ifdef ALICE_COSIM
+	alice_pt_frame_tick = true;	/* plan 2f-2 D2: PT_FRAME at the end of this do_cck() */
+#endif
 	if (alice_harness_frames_limit < 0 || alice_harness_done) {
 		return;
 	}
@@ -8022,7 +8584,12 @@ static void alice_harness_vsync(void)
 			alice_harness_shot, ok ? "ok" : "failed");
 	}
 #ifdef ALICE_COSIM
-	alice_cosim_summary();
+	/* plan 2f-2 D2: with a trace the summary follows PT_END at the end of this do_cck() (alice_pt_cck_end()) */
+	if (alice_pt && alice_cosim_in_cck) {
+		alice_pt_quit = true;
+	} else {
+		alice_cosim_summary();
+	}
 #endif
 	fprintf(stderr, "alice-harness: quit after %u frames at cck %lld\n", alice_harness_frame,
 		(long long)currcycle_cck);
@@ -8695,6 +9262,11 @@ static uae_u32 custom_wget2(uaecptr addr, bool byte)
 	int hpos = current_hpos();
 
 	v = custom_wget_1(hpos, addr, 0, byte);
+#ifdef ALICE_COSIM
+	if (alice_pt_cpu_live) {
+		alice_pt_reg_capture((uae_u16)v);	/* plan 2f-2 D2: PT_CPU register read data */
+	}
+#endif
 #ifdef ACTION_REPLAY
 #ifdef ACTION_REPLAY_COMMON
 	addr &= 0x1fe;
@@ -9049,6 +9621,9 @@ static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 	   only while the copper block is off */
 	if (alice_cosim_on && !(copper_access && alice_cosim_copper_hdl)) {
 		alice_cosim_reg_write((uae_u16)addr, (uae_u16)value);
+	}
+	if (alice_pt_cpu_live && !copper_access) {
+		alice_pt_reg_capture((uae_u16)value);	/* plan 2f-2 D2: PT_CPU register write data */
 	}
 #endif
 #ifdef ACTION_REPLAY
@@ -10342,6 +10917,7 @@ static uae_u16 fetch16(struct rgabuf *r)
 	if (memwatch_enabled) {
 		debug_getpeekdma_value(v);
 	}
+	ALICE_PT(alice_pintrace_dma_read_value(v));
 	if (debug_dma) {
 		record_dma_read_value(v);
 	}
@@ -10367,6 +10943,7 @@ static uae_u32 fetch32_bpl(struct rgabuf *r)
 	if (memwatch_enabled) {
 		debug_getpeekdma_value_long(v, p - pm);
 	}
+	ALICE_PT(alice_pintrace_dma_read_value_wide(v, false));
 	if (debug_dma) {
 		record_dma_read_value_wide(v, false);
 	}
@@ -10392,6 +10969,7 @@ static uae_u32 fetch32_spr(struct rgabuf *r)
 	if (memwatch_enabled) {
 		debug_getpeekdma_value_long(v, p - pm);
 	}
+	ALICE_PT(alice_pintrace_dma_read_value_wide(v, false));
 	if (debug_dma) {
 		record_dma_read_value_wide(v, false);
 	}
@@ -10427,6 +11005,7 @@ static uae_u64 fetch64(struct rgabuf *r)
 		debug_getpeekdma_value_long((uae_u32)(v >> 32), p - pm1);
 		debug_getpeekdma_value_long((uae_u32)(v >> 0), p - pm2);
 	}
+	ALICE_PT(alice_pintrace_dma_read_value_wide(v, true));
 	if (debug_dma) {
 		record_dma_read_value_wide(v, true);
 	}
@@ -10472,6 +11051,7 @@ static void process_copper(struct rgabuf *r)
 	uae_u16 data = chipmem_wget_indirect(ip);
 
 #ifdef DEBUGGER
+	ALICE_PT(alice_pintrace_dma_read(reg, ip, DMARECORD_COPPER, 0));
 	if (debug_dma) {
 		int m = !(cop_state.ir[0] & 1) ? 1 : ((cop_state.ir[1] & 1) ? 3 : 2);
 		if (cop_state.irload2 && !(cop_state.ir[0] & 1)) {
@@ -10494,6 +11074,7 @@ static void process_copper(struct rgabuf *r)
 		}
 		record_dma_read(reg, ip, DMARECORD_COPPER, m);
 	}
+	ALICE_PT(alice_pintrace_dma_read_value(data));
 	if (debug_dma) {
 		record_dma_read_value(data);
 	}
@@ -13405,6 +13986,8 @@ static void handle_rga_out(void)
 			refptr = *r->p;
 			disinc = true;
 #ifdef DEBUGGER
+			ALICE_PT(alice_pintrace_dma_read(r->reg, *r->p, DMARECORD_REFRESH, r->refdat));
+			ALICE_PT(alice_pintrace_dma_read_value(0xffff));
 			if (debug_dma) {
 				int num = r->refdat;
 				record_dma_read(r->reg, *r->p, DMARECORD_REFRESH, num);
@@ -13463,6 +14046,7 @@ static void handle_rga_out(void)
 			uaecptr pt = s->pt;
 
 #ifdef DEBUGGER
+			ALICE_PT(alice_pintrace_dma_read(r->reg, *r->p, DMARECORD_SPRITE, num));
 			if (debug_dma) {
 				record_dma_read(r->reg, *r->p, DMARECORD_SPRITE, num);
 			}
@@ -13532,6 +14116,7 @@ static void handle_rga_out(void)
 			uaecptr pt = r->pv;
 
 #ifdef DEBUGGER
+			ALICE_PT(alice_pintrace_dma_read(r->reg, pt, DMARECORD_BITPLANE, num));
 			if (debug_dma) {
 				record_dma_read(r->reg, pt, DMARECORD_BITPLANE, num);
 				if (r->bplmod) {
@@ -13632,6 +14217,7 @@ static void handle_rga_out(void)
 			if (write) {
 				uae_u16 v = regs.chipset_latch_rw;
 #ifdef DEBUGGER
+				ALICE_PT(alice_pintrace_dma_write(r->reg, v, pt, DMARECORD_UHRESBPL, 0));
 				if (debug_dma) {
 					record_dma_write(r->reg, v, pt, DMARECORD_UHRESBPL, 0);
 					if (r->bplmod) {
@@ -13645,6 +14231,7 @@ static void handle_rga_out(void)
 				chipmem_wput_indirect(pt, v);
 			} else {
 #ifdef DEBUGGER
+				ALICE_PT(alice_pintrace_dma_read(r->reg, pt, DMARECORD_UHRESBPL, 0));
 				if (debug_dma) {
 					record_dma_read(r->reg, pt, DMARECORD_UHRESBPL, 0);
 					if (r->bplmod) {
@@ -13661,6 +14248,7 @@ static void handle_rga_out(void)
 				if (memwatch_enabled) {
 					debug_getpeekdma_value(v);
 				}
+				ALICE_PT(alice_pintrace_dma_read_value(v));
 				if (debug_dma) {
 					record_dma_read_value(v);
 				}
@@ -13685,6 +14273,7 @@ static void handle_rga_out(void)
 				uae_u16 v = regs.chipset_latch_rw;
 				chipmem_wput_indirect(pt, v);
 #ifdef DEBUGGER
+				ALICE_PT(alice_pintrace_dma_write(r->reg, v, pt, DMARECORD_UHRESSPR, 0));
 				if (debug_dma) {
 					record_dma_write(r->reg, v, pt, DMARECORD_UHRESSPR, 0);
 				}
@@ -13694,6 +14283,7 @@ static void handle_rga_out(void)
 #endif
 			} else {
 #ifdef DEBUGGER
+				ALICE_PT(alice_pintrace_dma_read(r->reg, pt, DMARECORD_UHRESSPR, 0));
 				if (debug_dma) {
 					record_dma_read(r->reg, pt, DMARECORD_UHRESSPR, 0);
 				}
@@ -13707,6 +14297,7 @@ static void handle_rga_out(void)
 				if (memwatch_enabled) {
 					debug_getpeekdma_value(v);
 				}
+				ALICE_PT(alice_pintrace_dma_read_value(v));
 				if (debug_dma) {
 					record_dma_read_value(v);
 				}
@@ -13726,6 +14317,8 @@ static void handle_rga_out(void)
 				chipmem_wput_indirect(*r->p, r->value);
 			} else {
 #ifdef DEBUGGER
+				ALICE_PT(alice_pintrace_dma_read(r->reg, *r->p, DMARECORD_REFRESH, 0));
+				ALICE_PT(alice_pintrace_dma_read_value(0xffff));
 				if (debug_dma) {
 					record_dma_read(r->reg, *r->p, DMARECORD_REFRESH, 0);
 					record_dma_read_value(0xffff);
@@ -14066,6 +14659,11 @@ uae_u32 wait_cpu_cycle_read(uaecptr addr, int mode)
 
 	blt_info.nasty_cnt = blt_info.blit_interrupt_trigger && aga_mode ? -0x7fffffff : 0;
 	dma_cycle(&ipl);
+#ifdef ALICE_COSIM
+	if (alice_pt) {
+		alice_pt_cpu_begin();	/* plan 2f-2 D2 */
+	}
+#endif
 
 #ifdef DEBUGGER
 	if (debug_dma) {
@@ -14115,6 +14713,15 @@ uae_u32 wait_cpu_cycle_read(uaecptr addr, int mode)
 	}
 #endif
 
+#ifdef ALICE_COSIM
+	if (alice_pt_cpu_live) {
+		/* plan 2f-2 D2: mode -3 reads the latch, no access */
+		if (mode >= -2) {
+			alice_pt_cpu(addr, mode, false, v);
+		}
+		alice_pt_cpu_live = false;
+	}
+#endif
 	x_do_cycles_post(CYCLE_UNIT, v);
 
 	regs.chipset_latch_rw = regs.chipset_latch_read = v;
@@ -14139,6 +14746,11 @@ void wait_cpu_cycle_write(uaecptr addr, int mode, uae_u32 v)
 
 	blt_info.nasty_cnt = blt_info.blit_interrupt_trigger && aga_mode ? -0x7fffffff : 0;
 	dma_cycle(&ipl);
+#ifdef ALICE_COSIM
+	if (alice_pt) {
+		alice_pt_cpu_begin();	/* plan 2f-2 D2 */
+	}
+#endif
 
 #ifdef DEBUGGER
 	if (debug_dma) {
@@ -14167,6 +14779,15 @@ void wait_cpu_cycle_write(uaecptr addr, int mode, uae_u32 v)
 		}
 	}
 
+#ifdef ALICE_COSIM
+	if (alice_pt_cpu_live) {
+		/* plan 2f-2 D2: modes -2 and -3 write nothing */
+		if (mode > -2) {
+			alice_pt_cpu(addr, mode, true, v);
+		}
+		alice_pt_cpu_live = false;
+	}
+#endif
 	x_do_cycles_post(CYCLE_UNIT, v);
 
 	regs.chipset_latch_rw = regs.chipset_latch_write = v;
@@ -14196,6 +14817,11 @@ uae_u32 wait_cpu_cycle_read_ce020(uaecptr addr, int mode)
 	// screen mode.
 	blt_info.nasty_cnt = blt_info.blit_interrupt_trigger ? -0x7fffffff : 0;
 	dma_cycle(&ipl);
+#ifdef ALICE_COSIM
+	if (alice_pt) {
+		alice_pt_cpu_begin();	/* plan 2f-2 D2 */
+	}
+#endif
 
 #ifdef DEBUGGER
 	if (debug_dma) {
@@ -14236,6 +14862,11 @@ uae_u32 wait_cpu_cycle_read_ce020(uaecptr addr, int mode)
 	}
 #endif
 
+#ifdef ALICE_COSIM
+	if (alice_pt_cpu_live) {
+		alice_pt_cpu(addr, mode, false, v);	/* plan 2f-2 D2 */
+	}
+#endif
 	regs.chipset_latch_rw = regs.chipset_latch_read = v;
 
 	x_do_cycles_post(CYCLE_UNIT, v);
@@ -14253,6 +14884,11 @@ void wait_cpu_cycle_write_ce020(uaecptr addr, int mode, uae_u32 v)
 
 	blt_info.nasty_cnt = blt_info.blit_interrupt_trigger ? -0x7fffffff : 0;
 	dma_cycle(&ipl);
+#ifdef ALICE_COSIM
+	if (alice_pt) {
+		alice_pt_cpu_begin();	/* plan 2f-2 D2 */
+	}
+#endif
 
 #ifdef DEBUGGER
 	if (debug_dma) {
@@ -14276,6 +14912,11 @@ void wait_cpu_cycle_write_ce020(uaecptr addr, int mode, uae_u32 v)
 		put_byte(addr, v);
 	}
 
+#ifdef ALICE_COSIM
+	if (alice_pt_cpu_live) {
+		alice_pt_cpu(addr, mode, true, v);	/* plan 2f-2 D2 */
+	}
+#endif
 	regs.chipset_latch_rw = regs.chipset_latch_write = v;
 
 	x_do_cycles_post(CYCLE_UNIT, v);
