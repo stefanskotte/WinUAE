@@ -3040,6 +3040,19 @@ static uae_u32 REGPARAM2 hardfile_beginio (TrapContext *ctx)
 	}
 	put_byte_host(iobuf + 31, 0);
 	canquick = hardfile_canquick(ctx, hfd, iobuf);
+#ifdef ALICE_COSIM
+	/* ralice-hdl harness: ALICE_HARNESS_SYNC_IO=1 runs every request on the quick (synchronous) path, so that a
+	   hard drive boot is deterministic (the async thread replies at a host-timed emulated cycle). */
+	{
+		static int sync_io = -1;
+		if (sync_io < 0) {
+			const char *e = getenv("ALICE_HARNESS_SYNC_IO");
+			sync_io = e && e[0] == '1';
+		}
+		if (sync_io)
+			canquick = -1;
+	}
+#endif
 	if (((flags & 1) && canquick) || (canquick < 0)) {
 		hf_log (_T("hf quickio unit=%d request=%p cmd=%d\n"), unit, request, cmd);
 		if (hardfile_do_io(ctx, hfd, hfpd, iobuf, request)) {
