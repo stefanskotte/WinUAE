@@ -6756,6 +6756,8 @@ void custom_cpuchange(void)
  * Harness hooks, always compiled, active only when the variable is set:
  *   ALICE_COSIM_FRAMES=N   quit after N frames (vsyncs since emulator start)
  *   ALICE_COSIM_SHOT=path  at that last frame save the display as a PNG to path
+ *   ALICE_COSIM_SHOT_EVERY=N, ALICE_COSIM_SHOT_FROM=F, ALICE_COSIM_SHOT_DIR=dir
+ *                          also save dir/frame_NNNNN.png every N frames from frame F on (harness only)
  *
  * Co-simulation, compiled only with -DWINUAE_UNIX_ALICE_COSIM_DIR=<ralice-hdl repo>
  * (ALICE_COSIM=1, links <repo>/cosim/build/libalice_cosim.a, API in <repo>/cosim/alice_cosim.h):
@@ -6905,6 +6907,8 @@ void custom_cpuchange(void)
  */
 static int alice_harness_frames_limit = -1;
 static const char *alice_harness_shot;
+static const char *alice_harness_shot_dir;
+static unsigned alice_harness_shot_every, alice_harness_shot_from;
 static unsigned alice_harness_frame;
 static bool alice_harness_done;
 
@@ -8722,6 +8726,14 @@ static void alice_hook_reset(bool hardreset)
 		if (s && *s) {
 			alice_harness_shot = s;
 		}
+		s = getenv("ALICE_COSIM_SHOT_EVERY");
+		if (s && *s) {
+			alice_harness_shot_every = (unsigned)atoi(s);
+			s = getenv("ALICE_COSIM_SHOT_FROM");
+			alice_harness_shot_from = s && *s ? (unsigned)atoi(s) : 0;
+			s = getenv("ALICE_COSIM_SHOT_DIR");
+			alice_harness_shot_dir = s && *s ? s : ".";
+		}
 #ifdef ALICE_COSIM
 		alice_cosim_init_env();
 #endif
@@ -8781,7 +8793,17 @@ static void alice_harness_vsync(void)
 	if (alice_harness_frames_limit < 0 || alice_harness_done) {
 		return;
 	}
-	if (++alice_harness_frame < (unsigned)alice_harness_frames_limit) {
+	++alice_harness_frame;
+	if (alice_harness_shot_every && alice_harness_frame >= alice_harness_shot_from &&
+	    (alice_harness_frame - alice_harness_shot_from) % alice_harness_shot_every == 0) {
+		/* periodic screenshots (harness only; the flush only waits for the drawing thread, as below) */
+		char path[1024];
+		snprintf(path, sizeof path, "%s/frame_%05u.png", alice_harness_shot_dir, alice_harness_frame);
+		draw_denise_line_queue_flush();
+		bool ok = screenshot_save(0, path);
+		fprintf(stderr, "alice-harness: frame %u screenshot %s: %s\n", alice_harness_frame, path, ok ? "ok" : "failed");
+	}
+	if (alice_harness_frame < (unsigned)alice_harness_frames_limit) {
 		return;
 	}
 	alice_harness_done = true;
