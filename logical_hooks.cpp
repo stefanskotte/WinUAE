@@ -28,6 +28,7 @@
 #include "logical_hooks.h"
 #include "uae.h"
 #include "inputdevice.h"
+#include "inputdevice.h"
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
 bool logical_ciaa_ta_dead = false;
@@ -256,11 +257,13 @@ static void input_frame(unsigned f)
  *     crash        halt the CPU, as a double bus fault: no ROM reads until the next reset
  *     shot <path>  save the display as a PNG
  *     role <A|B>:<16|hi|lo>  write that adapter's role to its flash, as `swd.sh role` does over SWD
+ *     key <hex>    press the Amiga key with that raw code (e.g. 4e = right, 44 = Return), release 2 frames on
  * The model's clock is the frame count (20 ms a frame), monotonic across resets. */
 bool logical_wifirom;
 struct wf_event { unsigned frame; std::string action, arg; };
 static std::vector<wf_event> wf_events;
-static unsigned wf_frame, wf_release_at;
+static unsigned wf_frame, wf_release_at, wf_key_up_at;
+static int wf_key = -1;
 extern bool screenshot_save(int monid, const TCHAR *path);
 
 static void wifirom_script(const char *s)
@@ -287,6 +290,10 @@ static void wifirom_vsync(void)
 		fprintf(stderr, "wifirom-script: frame %u: reset released\n", wf_frame);
 		uae_reset(0, 1);
 	}
+	if (wf_key >= 0 && wf_frame >= wf_key_up_at) {
+		inputdevice_do_keyboard(wf_key, 0);
+		wf_key = -1;
+	}
 	for (const wf_event &ev : wf_events) {
 		if (ev.frame != wf_frame)
 			continue;
@@ -296,6 +303,10 @@ static void wifirom_vsync(void)
 			wf_release_at = wf_frame + (unsigned)(atoi(ev.arg.c_str()) + 19) / 20;
 		} else if (ev.action == "crash") {
 			cpu_halt(CPU_HALT_DOUBLE_FAULT);
+		} else if (ev.action == "key") {
+			wf_key = (int)strtol(ev.arg.c_str(), NULL, 16);
+			wf_key_up_at = wf_frame + 2;
+			inputdevice_do_keyboard(wf_key, 1);
 		} else if (ev.action == "role") {
 			int k = ev.arg[0] == 'B' ? 1 : 0;
 			std::string r = ev.arg.substr(2);
