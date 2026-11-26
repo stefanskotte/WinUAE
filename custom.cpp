@@ -7661,8 +7661,9 @@ static const struct alice_cosim_block alice_cosim_blocks[ALICE_BLOCK_COUNT] = { 
 
 /* ---- Pin-trace export (ralice-hdl plan 2f-2 D2, Task 3) ----
  * ALICE_PINTRACE=<path> writes the pin trace of the run (cosim/pintrace.h, D1) to <path> (a file or a FIFO). It needs
- * every block in shadow and the pin-timing build (D3, build-cosim-pin: the library refuses the MV_NEXT = 0 build's
- * trace runs with init -7); without them the hook refuses (one error line, exit 2). The header has timing 1: the run
+ * every block in shadow, the pin-timing build (D3, build-cosim-pin: the library refuses the MV_NEXT = 0 build's
+ * trace runs with init -7) and cycle-exact emulation ("alice-pintrace: needs cycle-exact", ralice-hdl plan 2g-1 Task 1);
+ * without them the hook refuses (one error line, exit 2). The header has timing 1: the run
  * defers every Alice-register write by one CCK (pin timing, below).
  * Trace CCK: currcycle_cck - alice_pt_base, alice_pt_base = currcycle_cck at the power-up hard reset (trace CCK 0 is the
  * first do_cck() after it). alice_pintrace_next_cck is 0 there and the finished CCK's index + 1 after each do_cck().
@@ -8553,6 +8554,16 @@ static void alice_cosim_init_env(void)
 		}
 		if (!shadow) {
 			fprintf(stderr, "alice-cosim: ALICE_PINTRACE needs every block in shadow (ALICE_COSIM=%s)\n", modes);
+			alice_cosim_finish();
+			fflush(NULL);
+			_exit(2);
+		}
+		/* ralice-hdl plan 2g-1 Task 1 (2f-2 T3 M5): a trace is a CCK-exact record only in cycle-exact emulation; refused
+		   here (exit 2, a request the hook cannot carry out) before the cosim's own refusal below (exit 3) */
+		if (!alice_cosim_ce()) {
+			fprintf(stderr, "alice-pintrace: needs cycle-exact emulation (cpu_cycle_exact %d, cpu_memory_cycle_exact %d, "
+				"blitter_cycle_exact %d)\n", (int)currprefs.cpu_cycle_exact, (int)currprefs.cpu_memory_cycle_exact,
+				(int)currprefs.blitter_cycle_exact);
 			alice_cosim_finish();
 			fflush(NULL);
 			_exit(2);
