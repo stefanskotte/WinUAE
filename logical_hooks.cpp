@@ -26,6 +26,7 @@
 #include "memory.h"
 #include "newcpu.h"
 #include "logical_hooks.h"
+#include "uae.h"
 #include "inputdevice.h"
 
 uae_u32 logical_chip_alias_mask = 0xffffffff;
@@ -173,6 +174,10 @@ static void rx_drop_in_flight(void);
 
 void logical_reset(bool hardreset)
 {
+#ifdef WIFIROM_MODEL
+	if (logical_wifirom)
+		kickmem_bank.baseaddr_direct_r = NULL;
+#endif
 	unsigned f = lh_frame();
 	int line = vpos;
 	if (hardreset && !lh_anchored) {
@@ -242,8 +247,72 @@ static void input_frame(unsigned f)
 	}
 }
 
+#ifdef WIFIROM_MODEL
+/* ---- wifirom adapter model ----
+ *   WIFIROM_FLASH=<flash.bin>[,<flash2.bin>]  one adapter (16-bit), or a 32-bit pair (high, low)
+ *   WIFIROM_SCRIPT="<frame> <action> [arg];..."  frames since start (50 per second on PAL):
+ *     reset <ms>   hold the machine in reset for ms (CPU halted, then a keyboard reset), as
+ *                  Ctrl+Amiga+Amiga held that long; 500 is a tap (the keyboard's minimum)
+ *     crash        halt the CPU, as a double bus fault: no ROM reads until the next reset
+ *     shot <path>  save the display as a PNG
+ *     role <A|B>:<16|hi|lo>  write that adapter's role to its flash, as `swd.sh role` does over SWD
+ * The model's clock is the frame count (20 ms a frame), monotonic across resets. */
+bool logical_wifirom;
+struct wf_event { unsigned frame; std::string action, arg; };
+static std::vector<wf_event> wf_events;
+static unsigned wf_frame, wf_release_at;
+extern bool screenshot_save(int monid, const TCHAR *path);
+
+static void wifirom_script(const char *s)
+{
+	std::string all(s);
+	size_t p = 0;
+	while (p < all.size()) {
+		size_t e = all.find(';', p);
+		std::string item = all.substr(p, e == std::string::npos ? std::string::npos : e - p);
+		p = e == std::string::npos ? all.size() : e + 1;
+		char act[32] = "", arg[512] = "";
+		unsigned f;
+		if (sscanf(item.c_str(), " %u %31s %511s", &f, act, arg) >= 2)
+			wf_events.push_back({f, act, arg});
+	}
+}
+
+static void wifirom_vsync(void)
+{
+	wf_frame++;
+	wifirom_sim_frame((unsigned long long)wf_frame * 20000ULL);
+	if (wf_release_at && wf_frame >= wf_release_at) {
+		wf_release_at = 0;
+		fprintf(stderr, "wifirom-script: frame %u: reset released\n", wf_frame);
+		uae_reset(0, 1);
+	}
+	for (const wf_event &ev : wf_events) {
+		if (ev.frame != wf_frame)
+			continue;
+		fprintf(stderr, "wifirom-script: frame %u: %s %s\n", wf_frame, ev.action.c_str(), ev.arg.c_str());
+		if (ev.action == "reset") {
+			cpu_halt(CPU_HALT_DOUBLE_FAULT);	/* held in reset: no bus cycles */
+			wf_release_at = wf_frame + (unsigned)(atoi(ev.arg.c_str()) + 19) / 20;
+		} else if (ev.action == "crash") {
+			cpu_halt(CPU_HALT_DOUBLE_FAULT);
+		} else if (ev.action == "role") {
+			int k = ev.arg[0] == 'B' ? 1 : 0;
+			std::string r = ev.arg.substr(2);
+			wifirom_sim_set_role(k, r == "hi" ? 1 : r == "lo" ? 2 : 0);
+		} else if (ev.action == "shot") {
+			screenshot_save(0, ev.arg.c_str());
+		}
+	}
+}
+#endif
+
 void logical_vsync(void)
 {
+#ifdef WIFIROM_MODEL
+	if (logical_wifirom)
+		wifirom_vsync();
+#endif
 	lh_frames++;
 	if (!in_events.empty())
 		input_frame(lh_frame());
@@ -925,6 +994,16 @@ static void logical_hooks_init(void)
 		romport_log = open_log(s);
 		logical_romport = romport_log != NULL;
 	}
+#ifdef WIFIROM_MODEL
+	if ((s = getenv("WIFIROM_FLASH")) && *s) {
+		logical_wifirom = wifirom_sim_init(s) > 0;
+		/* every Kickstart access must reach the model: no direct pointer into the ROM buffer */
+		if (logical_wifirom)
+			kickmem_bank.flags &= ~ABFLAG_DIRECTACCESS;
+		if ((s = getenv("WIFIROM_SCRIPT")) && *s)
+			wifirom_script(s);
+	}
+#endif
 	if ((s = getenv("LOGICAL_FAULT_ACK_LOW")) && atoi(s)) {
 		rx_enabled = true;
 		rx_stuck_low = true;

@@ -1897,6 +1897,25 @@ if(WINUAE_UNIX_ALICE_COSIM_DIR)
     message(STATUS "Alice co-simulation: ${WINUAE_UNIX_ALICE_COSIM_DIR} (${WINUAE_ALICE_COSIM_LIB})")
 endif()
 
+# The wifirom adapter model: the adapter firmware's own sources (<dir>/firmware/adapter/src) built against
+# the stand-ins in <dir>/firmware/sim, answering Kickstart reads when WIFIROM_FLASH is set (logical_hooks.cpp).
+set(WINUAE_UNIX_WIFIROM_DIR "" CACHE PATH "wifirom repo root; builds the wifirom adapter model in")
+if(WINUAE_UNIX_WIFIROM_DIR)
+    set(WIFIROM_FW "${WINUAE_UNIX_WIFIROM_DIR}/firmware")
+    add_library(wifirom_model STATIC
+        ${WIFIROM_FW}/sim/wifirom_sim.c
+        ${WIFIROM_FW}/adapter/src/romswitch.c
+        ${WIFIROM_FW}/adapter/src/rom_store.c
+        ${WIFIROM_FW}/adapter/src/rom_image.c
+        ${WIFIROM_FW}/adapter/src/crc32.c)
+    target_include_directories(wifirom_model PRIVATE ${WIFIROM_FW}/sim/include ${WIFIROM_FW}/sim ${WIFIROM_FW}/adapter/src)
+    target_compile_definitions(wifirom_model PRIVATE WIFIROM_SIM=1 printf=wifirom_sim_printf)
+    target_compile_options(wifirom_model PRIVATE -include ${WIFIROM_FW}/sim/rom_image_sim.h)
+    target_compile_definitions(winuae_core PRIVATE WIFIROM_MODEL=1)
+    list(APPEND WINUAE_UNIX_EXTRA_LIBRARIES wifirom_model)
+    message(STATUS "wifirom adapter model: ${WIFIROM_FW}")
+endif()
+
 if(WINUAE_UNIX_BUILD_EXECUTABLE)
     add_executable(winuae_unix $<TARGET_OBJECTS:winuae_core>)
     # Keep the developer-facing target name stable; the produced binary is

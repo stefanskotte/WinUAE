@@ -1115,6 +1115,10 @@ static uae_u32 REGPARAM2 kickmem_lget(uaecptr addr)
 	} else {
 		addr &= kickmem_bank.mask;
 		logical_rom_read(addr);
+#ifdef WIFIROM_MODEL
+		if (logical_wifirom)
+			return wifirom_sim_read(addr, 4);
+#endif
 		p = (uae_u32*)(kickmem_bank.baseaddr + addr);
 	}
 	uae_u32 m = do_get_mem_long(p);
@@ -1140,6 +1144,10 @@ static uae_u32 REGPARAM2 kickmem_wget(uaecptr addr)
 	} else {
 		addr &= kickmem_bank.mask;
 		logical_rom_read(addr);
+#ifdef WIFIROM_MODEL
+		if (logical_wifirom)
+			return wifirom_sim_read(addr, 2);
+#endif
 		p = (uae_u16*)(kickmem_bank.baseaddr + addr);
 	}
 	uae_u16 m = do_get_mem_word(p);
@@ -1165,6 +1173,10 @@ static uae_u32 REGPARAM2 kickmem_bget(uaecptr addr)
 	} else {
 		addr &= kickmem_bank.mask;
 		logical_rom_read(addr);
+#ifdef WIFIROM_MODEL
+		if (logical_wifirom)
+			return wifirom_sim_read(addr, 1);
+#endif
 		p = (uae_u8*)(kickmem_bank.baseaddr + addr);
 	}
 	uae_u8 m = *p;

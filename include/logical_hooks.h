@@ -156,4 +156,16 @@ static inline void logical_rom_read(uae_u32 ofs)
 		logical_romport_read(ofs);
 }
 
+#ifdef WIFIROM_MODEL
+/* The wifirom adapter model (wifirom repo, firmware/sim): with WIFIROM_FLASH set, every Kickstart read
+ * is answered by the adapter firmware's own code, run against a flash image. See logical_hooks.cpp. */
+extern bool logical_wifirom;
+extern "C" {
+int wifirom_sim_init(const char *files);
+uae_u32 wifirom_sim_read(uae_u32 ofs, int size);
+void wifirom_sim_frame(unsigned long long us);
+void wifirom_sim_set_role(int k, int role);
+}
+#endif
+
 #endif /* UAE_LOGICAL_HOOKS_H */
