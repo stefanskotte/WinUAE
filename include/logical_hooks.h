@@ -165,6 +165,7 @@ int wifirom_sim_init(const char *files);
 uae_u32 wifirom_sim_read(uae_u32 ofs, int size);
 void wifirom_sim_frame(unsigned long long us);
 void wifirom_sim_set_role(int k, int role);
+int wifirom_sim_restart(int i);
 }
 #endif
 

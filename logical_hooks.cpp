@@ -257,6 +257,8 @@ static void input_frame(unsigned f)
  *     crash        halt the CPU, as a double bus fault: no ROM reads until the next reset
  *     shot <path>  save the display as a PNG
  *     role <A|B>:<16|hi|lo>  write that adapter's role to its flash, as `swd.sh role` does over SWD
+ *     restart <n|menu>  the link's RESTART: restart the running machine into image n, or into the banner
+ *     chipreset    reset the chips only, as the main board pulling /RST does (the 68000 runs on)
  *     key <hex>    press the Amiga key with that raw code (e.g. 4e = right, 44 = Return), release 2 frames on
  * The model's clock is the frame count (20 ms a frame), monotonic across resets. */
 bool logical_wifirom;
@@ -311,6 +313,12 @@ static void wifirom_vsync(void)
 			int k = ev.arg[0] == 'B' ? 1 : 0;
 			std::string r = ev.arg.substr(2);
 			wifirom_sim_set_role(k, r == "hi" ? 1 : r == "lo" ? 2 : 0);
+		} else if (ev.action == "restart") {	/* the link's RESTART: image n, or "menu" for the banner */
+			int ok = wifirom_sim_restart(ev.arg == "menu" ? -1 : atoi(ev.arg.c_str()));
+			if (!ok)
+				fprintf(stderr, "wifirom-script: restart refused\n");
+		} else if (ev.action == "chipreset") {	/* the main board pulling /RST: chips reset, the 68000 runs on */
+			cpureset();
 		} else if (ev.action == "shot") {
 			screenshot_save(0, ev.arg.c_str());
 		}
